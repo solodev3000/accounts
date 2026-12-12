@@ -1,0 +1,9 @@
+# https://developers.cloudflare.com/workers/static-assets/headers
+# https://opennext.js.org/cloudflare/caching#static-assets-caching
+/_next/static/*
+  Cache-Control: public,max-age=31536000,immutable
+
+# Other sites import this as an ES module, which browsers only allow with CORS.
+/accounts-sdk.js
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600

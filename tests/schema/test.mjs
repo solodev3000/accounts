@@ -1,0 +1,1070 @@
+import { PGlite } from "@electric-sql/pglite";
+import { citext } from "@electric-sql/pglite/contrib/citext";
+import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
+
+const root = process.argv[2];
+const db = new PGlite({ extensions: { citext, pgcrypto } });
+
+// Minimal stand-in for what Supabase provides.
+await db.exec(`
+  create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
+  create schema auth; create schema extensions;
+  create extension pgcrypto with schema extensions;
+  grant usage on schema public, auth, extensions to anon, authenticated, service_role;
+  create table auth.users (id uuid primary key default gen_random_uuid(), email text, is_anonymous boolean not null default false,
+    created_at timestamptz not null default now(), last_sign_in_at timestamptz);
+  create table auth.sessions (id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references auth.users (id) on delete cascade, created_at timestamptz not null default now(),
+    updated_at timestamptz, refreshed_at timestamp, not_after timestamptz, user_agent text, ip inet);
+  create table auth.identities (id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references auth.users (id) on delete cascade, provider text not null,
+    identity_data jsonb, created_at timestamptz not null default now());
+  create function auth.jwt() returns jsonb language sql stable as
+    $$ select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
+  create function auth.uid() returns uuid language sql stable as
+    $$ select nullif(auth.jwt() ->> 'sub', '')::uuid $$;
+  alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+  alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
+  alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+`);
+
+const dir = join(root, "supabase", "migrations");
+for (const f of readdirSync(dir).sort()) {
+  await db.exec(readFileSync(join(dir, f), "utf8"));
+  console.log("applied", f);
+}
+await db.exec(readFileSync(join(root, "supabase", "seed.example.sql"), "utf8"));
+console.log("applied seed.example.sql");
+
+let pass = 0, fail = 0;
+const ok = (name, cond, extra = "") => {
+  cond ? pass++ : fail++;
+  console.log(cond ? "  ok  " : "  FAIL", name, extra);
+};
+
+async function as(role, userId, sql, params = [], anonymous = false) {
+  await db.exec("reset role");
+  const claims = userId ? JSON.stringify({ sub: userId, is_anonymous: anonymous }) : "";
+  await db.query("select set_config('request.jwt.claims', $1, false)", [claims]);
+  await db.exec(`set role ${role}`);
+  try {
+    return await db.query(sql, params);
+  } finally {
+    await db.exec("reset role");
+  }
+}
+const fails = async (name, code, fn) => {
+  try {
+    await fn();
+    ok(name, false, "(no error raised)");
+  } catch (e) {
+    ok(name, String(e.message).includes(code), `-> ${e.message}`);
+  }
+};
+
+const A = (await db.query("insert into auth.users (email) values ('a@x.test') returning id")).rows[0].id;
+const B = (await db.query("insert into auth.users (email) values ('b@x.test') returning id")).rows[0].id;
+ok("profiles created by trigger",
+  (await db.query("select count(*)::int n from public.profiles")).rows[0].n === 2);
+
+// --- profiles
+await as("authenticated", A, "update public.profiles set username = 'Alice' where id = $1", [A]);
+await fails("username is unique ignoring case", "duplicate", () =>
+  as("authenticated", B, "update public.profiles set username = 'alice' where id = $1", [B]));
+const r0 = await as("authenticated", B, "update public.profiles set display_name = 'x' where id = $1", [A]);
+ok("cannot edit another profile", r0.affectedRows === 0);
+await fails("cannot write presence columns directly", "permission denied", () =>
+  as("authenticated", A, "update public.profiles set last_seen_at = now() where id = $1", [A]));
+await as("authenticated", A, "select public.heartbeat('my-game')");
+ok("heartbeat sets product", (await db.query(
+  "select current_product p from public.profiles where id = $1", [A])).rows[0].p === "my-game");
+
+// --- hand-off
+const verifier = randomBytes(32).toString("base64url");
+const challenge = createHash("sha256").update(verifier).digest("base64url");
+const uri = "http://127.0.0.1:53111/callback";
+const code = (await as("authenticated", A,
+  "select public.handoff_create('my-game', $1, $2) c", [uri, challenge])).rows[0].c;
+ok("handoff code issued", typeof code === "string" && code.length === 64);
+await fails("redirect outside allow-list refused", "redirect_not_allowed", () =>
+  as("authenticated", A, "select public.handoff_create('my-game', 'https://evil.test/', $1)", [challenge]));
+await fails("lookalike host refused", "redirect_not_allowed", () =>
+  as("authenticated", A, "select public.handoff_create('my-game', 'https://play.example.com.evil.test/', $1)", [challenge]));
+for (const bad of [
+  "http://127.0.0.1:1@evil.test/", "http://127.0.0.1:53111@evil.test/callback", "http://127.0.0.1:@evil.test/",
+  "http://127.0.0.1:x:y@evil.test/", "http://127.0.0.1:1\\@evil.test/", "http://127.0.0.1:1\t@evil.test/",
+  "http://127.0.0.1:1\n@evil.test/", "http://127.0.0.1:1.evil.test/", "http://127.0.0.1:", "http://127.0.0.1:1?@evil.test/",
+]) {
+  await fails(`port wildcard refuses ${JSON.stringify(bad)}`, "redirect_not_allowed", () =>
+    as("authenticated", A, "select public.handoff_create('my-game', $1, $2)", [bad, challenge]));
+}
+await db.query(`insert into public.products (id, name, redirect_uris) values
+  ('loose-game', 'Loose', array['https://loose.test*', 'https://*', 'loose://auth*'])`);
+for (const bad of ["https://loose.test.evil.test/", "https://loose.test@evil.test/", "https://evil.test/", "loose://auth.evil"]) {
+  await fails(`a wildcard never covers the host: ${bad}`, "redirect_not_allowed", () =>
+    as("authenticated", A, "select public.handoff_create('loose-game', $1, $2)", [bad, challenge]));
+}
+for (const good of ["http://127.0.0.1:5000", "http://127.0.0.1:65535/callback?x=1", "mygame://auth", "https://play.example.com/a/b?c=d"]) {
+  ok(`redirect allowed: ${good}`, (await db.query(
+    "select public.redirect_allowed('my-game', $1) r", [good])).rows[0].r === true);
+}
+await fails("guest cannot hand off", "guest_accounts_cannot_hand_off", () =>
+  as("authenticated", A, "select public.handoff_create('my-game', $1, $2)", [uri, challenge], true));
+await fails("client cannot consume codes", "permission denied", () =>
+  as("authenticated", A, "select public.handoff_consume($1, $2, $3)", [code, verifier, uri]));
+const u1 = (await as("service_role", null,
+  "select public.handoff_consume($1, $2, $3) u", [code, verifier, uri])).rows[0].u;
+ok("handoff consumed for right user", u1 === A);
+await fails("code is single use", "invalid_code", () =>
+  as("service_role", null, "select public.handoff_consume($1, $2, $3)", [code, verifier, uri]));
+const code2 = (await as("authenticated", A,
+  "select public.handoff_create('my-game', $1, $2) c", [uri, challenge])).rows[0].c;
+const u2 = (await as("service_role", null,
+  "select public.handoff_consume($1, 'wrong-verifier-wrong-verifier-wrong-verifier-x', $2) u", [code2, uri])).rows[0].u;
+ok("wrong verifier gets nothing", u2 === null);
+await fails("wrong verifier burns the code", "invalid_code", () =>
+  as("service_role", null, "select public.handoff_consume($1, $2, $3)", [code2, verifier, uri]));
+
+// --- economy
+await fails("client cannot grant currency", "permission denied", () =>
+  as("authenticated", A, "select public.wallet_apply($1, 'diamonds', 1000, 'x', 'key-00000001')", [A]));
+await as("service_role", null, "select public.wallet_apply($1, 'diamonds', 1000, 'test', 'key-grant-0001')", [A]);
+await as("service_role", null, "select public.wallet_apply($1, 'diamonds', 1000, 'test', 'key-grant-0001')", [A]);
+const bal = async (u, c) => (await db.query(
+  "select balance::int b from public.wallets where user_id = $1 and currency_id = $2", [u, c])).rows[0]?.b ?? 0;
+ok("grant is idempotent", (await bal(A, "diamonds")) === 1000);
+await fails("client cannot edit wallet row", "permission denied", () =>
+  as("authenticated", A, "update public.wallets set balance = 999999 where user_id = $1", [A]));
+ok("other player cannot see wallet", (await as("authenticated", B,
+  "select * from public.wallets where user_id = $1", [A])).rows.length === 0);
+
+await as("authenticated", A, "select public.purchase_sku('my-game:dlc-1', 'buy-dlc-00001')");
+ok("purchase takes price", (await bal(A, "diamonds")) === 500);
+ok("purchase grants entitlement", (await as("authenticated", A,
+  "select * from public.entitlements")).rows.length === 1);
+const rep = (await as("authenticated", A,
+  "select public.purchase_sku('my-game:dlc-1', 'buy-dlc-00001') j")).rows[0].j;
+ok("purchase replay charges nothing", rep.replayed === true && (await bal(A, "diamonds")) === 500);
+await fails("cannot buy owned item twice", "already_owned", () =>
+  as("authenticated", A, "select public.purchase_sku('my-game:dlc-1', 'buy-dlc-00002')"));
+await as("authenticated", A, "select public.purchase_sku('my-game:coins-1000', 'buy-coins-0001')");
+ok("currency pack converts", (await bal(A, "diamonds")) === 400 && (await bal(A, "my-game:coins")) === 1000);
+await fails("real-money sku not buyable in-account", "not_purchasable", () =>
+  as("authenticated", A, "select public.purchase_sku('diamonds-500', 'buy-dia-000001')"));
+await fails("cannot overspend", "insufficient_funds", () =>
+  as("authenticated", A, "select public.spend('diamonds', 401, 'test', 'spend-0000001')"));
+await fails("cannot spend negative", "bad_amount", () =>
+  as("authenticated", A, "select public.spend('diamonds', -50, 'test', 'spend-0000002')"));
+await as("authenticated", A, "select public.spend('diamonds', 400, 'test', 'spend-0000003')");
+ok("spend to zero", (await bal(A, "diamonds")) === 0);
+await fails("failed purchase leaves no entitlement", "insufficient_funds", () =>
+  as("authenticated", B, "select public.purchase_sku('my-game:dlc-1', 'buy-dlc-b-0001')"));
+ok("B owns nothing", (await db.query(
+  "select count(*)::int n from public.entitlements where user_id = $1", [B])).rows[0].n === 0);
+await as("service_role", null, "select public.grant_sku($1, 'diamonds-500', 'stripe-evt-0001', 'store')", [B]);
+await as("service_role", null, "select public.grant_sku($1, 'diamonds-500', 'stripe-evt-0001', 'store')", [B]);
+ok("server grant is idempotent", (await bal(B, "diamonds")) === 500);
+
+await as("authenticated", A, "select public.claim_reward('my-game:level-complete', 'reward-000001')");
+await as("authenticated", A, "select public.claim_reward('my-game:level-complete', 'reward-000001')");
+ok("reward pays once per key", (await bal(A, "my-game:coins")) === 1050);
+await fails("reward cooldown enforced", "reward_on_cooldown", () =>
+  as("authenticated", A, "select public.claim_reward('my-game:level-complete', 'reward-000002')"));
+const ledgerSum = (await db.query(
+  "select coalesce(sum(delta), 0)::int s from public.ledger where user_id = $1 and currency_id = 'my-game:coins'", [A])).rows[0].s;
+ok("ledger sums to balance", ledgerSum === (await bal(A, "my-game:coins")));
+
+// --- saves
+const v1 = (await as("authenticated", A,
+  "select public.save_put('my-game', 'default', '{\"level\":1}'::jsonb) v")).rows[0].v;
+const v2 = (await as("authenticated", A,
+  "select public.save_put('my-game', 'default', '{\"level\":2}'::jsonb, 1) v")).rows[0].v;
+ok("save versions increase", v1 === 1 && v2 === 2);
+await fails("stale save rejected", "save_conflict", () =>
+  as("authenticated", A, "select public.save_put('my-game', 'default', '{\"level\":9}'::jsonb, 1)"));
+ok("save kept newest", (await as("authenticated", A,
+  "select data from public.saves")).rows[0].data.level === 2);
+ok("other player cannot read save", (await as("authenticated", B,
+  "select * from public.saves")).rows.length === 0);
+await fails("client cannot write save row directly", "permission denied", () =>
+  as("authenticated", A, "update public.saves set data = '{}'::jsonb"));
+
+// --- social
+const s1 = (await as("authenticated", A, "select public.friend_request($1) s", [B])).rows[0].s;
+const s2 = (await as("authenticated", B, "select public.friend_request($1) s", [A])).rows[0].s;
+ok("mutual request becomes friendship", s1 === "pending" && s2 === "accepted");
+const fl = (await as("authenticated", B, "select * from public.friends_list()")).rows;
+ok("friends list shows friend online", fl.length === 1 && fl[0].username === "Alice" && fl[0].online === true);
+await fails("cannot friend yourself", "bad_target", () =>
+  as("authenticated", A, "select public.friend_request($1)", [A]));
+await as("authenticated", B, "select public.block_user($1)", [A]);
+ok("block removes friendship", (await db.query("select count(*)::int n from public.friendships")).rows[0].n === 0);
+await fails("blocked player cannot re-request", "not_allowed", () =>
+  as("authenticated", A, "select public.friend_request($1)", [B]));
+
+await as("authenticated", A, "select public.submit_score('my-game:high-score', 100)");
+const best = (await as("authenticated", A, "select public.submit_score('my-game:high-score', 50) b")).rows[0].b;
+ok("leaderboard keeps best", Number(best) === 100);
+await as("authenticated", B, "select public.submit_score('my-game:high-score', 300)");
+await fails("out-of-range score refused", "score_out_of_range", () =>
+  as("authenticated", A, "select public.submit_score('my-game:high-score', 99999999999)"));
+const top = (await as("authenticated", A, "select * from public.leaderboard_top('my-game:high-score')")).rows;
+ok("leaderboard ranks", top.length === 2 && top[0].user_id === B && Number(top[0].rank) === 1);
+const topF = (await as("authenticated", A, "select * from public.leaderboard_top('my-game:high-score', 50, true)")).rows;
+ok("friends-only leaderboard", topF.length === 1 && topF[0].user_id === A);
+
+// --- game tickets
+const G = (await db.query("insert into auth.users (is_anonymous) values (true) returning id")).rows[0].id;
+await fails("signed-out visitor cannot get a ticket", "permission denied", () =>
+  as("anon", null, "select public.game_ticket_create('my-game')"));
+await fails("ticket needs a real product", "unknown_product", () =>
+  as("authenticated", A, "select public.game_ticket_create('no-such-game')"));
+const stale = (await as("authenticated", A, "select public.game_ticket_create('my-game') t")).rows[0].t;
+const ticket = (await as("authenticated", A, "select public.game_ticket_create('my-game') t")).rows[0].t;
+ok("ticket issued", typeof ticket === "string" && ticket.length === 64 && ticket !== stale);
+await fails("asking again cancels the earlier ticket", "invalid_game_ticket", () =>
+  as("anon", null, "select public.game_ticket_redeem($1, 'my-game')", [stale]));
+await fails("players cannot read the ticket table", "permission denied", () =>
+  as("authenticated", A, "select * from public.game_tickets"));
+await db.query("insert into public.products (id, name) values ('other-game', 'Other')");
+await fails("ticket is bound to its product", "invalid_game_ticket", () =>
+  as("anon", null, "select public.game_ticket_redeem($1, 'other-game')", [ticket]));
+const who = (await as("anon", null, "select public.game_ticket_redeem($1, 'my-game') j", [ticket])).rows[0].j;
+ok("server redeems with only the public key", who.user_id === A && who.is_guest === false);
+await fails("ticket works once", "invalid_game_ticket", () =>
+  as("anon", null, "select public.game_ticket_redeem($1, 'my-game')", [ticket]));
+await fails("garbage ticket refused", "invalid_game_ticket", () =>
+  as("anon", null, "select public.game_ticket_redeem('nope', 'my-game')"));
+const guestTicket = (await as("authenticated", G, "select public.game_ticket_create('my-game') t", [], true)).rows[0].t;
+const guestWho = (await as("anon", null, "select public.game_ticket_redeem($1, 'my-game') j", [guestTicket])).rows[0].j;
+ok("guest ticket says guest", guestWho.user_id === G && guestWho.is_guest === true);
+const expiring = (await as("authenticated", A, "select public.game_ticket_create('my-game') t")).rows[0].t;
+await db.query("update public.game_tickets set expires_at = now() - interval '1 second' where user_id = $1", [A]);
+await fails("expired ticket refused", "invalid_game_ticket", () =>
+  as("anon", null, "select public.game_ticket_redeem($1, 'my-game')", [expiring]));
+
+// --- game characters
+await fails("players cannot register servers", "permission denied", () =>
+  as("authenticated", A, "select public.game_server_register('my-game', 'x')"));
+const key1 = (await as("service_role", null, "select public.game_server_register('my-game', 'One') k")).rows[0].k;
+const key2 = (await as("service_role", null, "select public.game_server_register('my-game', 'Two') k")).rows[0].k;
+const otherKey = (await as("service_role", null, "select public.game_server_register('other-game', 'Else') k")).rows[0].k;
+ok("server key issued once, only its hash kept", key1.length === 64 && (await db.query(
+  "select count(*)::int n from public.game_servers where key_hash = $1", [key1])).rows[0].n === 0);
+const newTicket = async (u, guest = false) =>
+  (await as("authenticated", u, "select public.game_ticket_create('my-game') t", [], guest)).rows[0].t;
+const enter = async (key, t) =>
+  (await as("anon", null, "select public.game_character_enter($1, $2, 'my-game') j", [key, t])).rows[0].j;
+const saveAnswer = async (key, saves) =>
+  (await as("anon", null, "select public.game_characters_save($1, 'my-game', $2::jsonb) j", [key, JSON.stringify(saves)])).rows[0].j;
+const save = async (key, saves) => (await saveAnswer(key, saves)).lost;
+
+await fails("no key, no character", "invalid_server_key", async () => enter("0".repeat(64), await newTicket(A)));
+await fails("another game's key is no key here", "invalid_server_key", async () => enter(otherKey, await newTicket(A)));
+const t1 = await newTicket(A);
+await fails("a wrong key leaves the ticket unspent", "invalid_server_key", () => enter("f".repeat(64), t1));
+const first = await enter(key1, t1);
+ok("first visit makes the character", first.user_id === A && first.is_new === true && first.version === 0
+  && first.player_number >= 1000001 && JSON.stringify(first.data) === "{}");
+await fails("ticket was spent by entering", "invalid_game_ticket", () => enter(key1, t1));
+ok("server saves what it holds", JSON.stringify(await save(key1, [{ user_id: A, data: { cash: 990, id: 18446744073709551615n.toString() } }])) === "[]");
+await fails("players cannot write their character", "permission denied", () =>
+  as("authenticated", A, "update public.game_characters set data = '{\"cash\":1}'::jsonb"));
+ok("player can read their own character", (await as("authenticated", A,
+  "select data from public.game_characters")).rows[0].data.cash === 990);
+ok("other players cannot", (await as("authenticated", B, "select * from public.game_characters")).rows.length === 0);
+
+const t2 = await newTicket(A);
+await fails("held on one server, refused on another", "character_in_use", () => enter(key2, t2));
+ok("the refused ticket is still good where they are", (await enter(key1, t2)).version === 1);
+ok("a server that doesn't hold it can't save it", JSON.stringify(await save(key2, [{ user_id: A, data: { cash: 5 } }])) === JSON.stringify([A]));
+ok("its save changed nothing", (await db.query("select data from public.game_characters where user_id = $1", [A])).rows[0].data.cash === 990);
+ok("a touch renews the hold without changing data", JSON.stringify(await save(key1, [{ user_id: A, data: null }])) === "[]"
+  && (await db.query("select version::int v from public.game_characters where user_id = $1", [A])).rows[0].v === 1);
+await save(key1, [{ user_id: A, data: { cash: 700 }, release: true }]);
+const moved = await enter(key2, await newTicket(A));
+ok("released: the other server gets the saved character", moved.data.cash === 700 && moved.version === 2 && moved.is_new === false
+  && moved.player_number === first.player_number);
+await db.query("update public.game_characters set held_until = now() - interval '1 second' where user_id = $1", [A]);
+const taken = await enter(key1, await newTicket(A));
+ok("a hold that ran out can be taken", taken.data.cash === 700);
+ok("the server that went quiet is told it lost the character", JSON.stringify(await save(key2, [{ user_id: A, data: { cash: 1 } }])) === JSON.stringify([A]));
+await fails("too many saves at once refused", "bad_saves", () =>
+  save(key1, Array.from({ length: 501 }, () => ({ user_id: A, data: null }))));
+
+// import of a character a server kept on disk
+const imp = async (key, user, number, data) => (await as("anon", null,
+  "select public.game_character_import($1, 'my-game', $2, $3, $4::jsonb) r", [key, user, number, JSON.stringify(data)])).rows[0].r;
+ok("import takes a character for an account with none", (await imp(key1, B, 7342779364016128, { cash: 42 })) === true);
+ok("import keeps the server's number", (await enter(key1, await newTicket(B))).player_number === 7342779364016128);
+ok("import never replaces a saved character", (await imp(key1, A, 55, { cash: 999999 })) === false
+  && (await db.query("select data from public.game_characters where user_id = $1", [A])).rows[0].data.cash === 700);
+ok("import for nobody is refused quietly", (await imp(key1, "00000000-0000-0000-0000-000000000000", 56, { cash: 1 })) === false);
+await fails("import needs a key", "invalid_server_key", () => imp("a".repeat(64), G, 57, { cash: 1 }));
+
+// bans that follow the player
+const ban = async (key, user, banned) => (await as("anon", null,
+  "select public.game_character_set_ban($1, 'my-game', $2, $3) r", [key, user, banned])).rows[0].r;
+await fails("banning needs a key", "invalid_server_key", () => ban("a".repeat(64), A, true));
+await fails("another game's key cannot ban here", "invalid_server_key", () => ban(otherKey, A, true));
+await fails("players cannot ban", "permission denied", () =>
+  as("authenticated", B, "update public.game_characters set banned = true"));
+ok("not banned to begin with", (await enter(key1, await newTicket(A))).banned === false);
+// A is held by server One; server Two bans them while they play there
+ok("a server bans a player another server holds", (await ban(key2, A, true)) === true);
+const told = await saveAnswer(key1, [{ user_id: A, data: { cash: 650 } }, { user_id: B, data: null }]);
+ok("the server they are on is told at its next save", JSON.stringify(told.banned) === JSON.stringify([A]) && told.lost.length === 0);
+ok("that save still landed", (await db.query("select data from public.game_characters where user_id = $1", [A])).rows[0].data.cash === 650);
+await save(key1, [{ user_id: A, data: null, release: true }]);
+const refused = await enter(key2, await newTicket(A));
+ok("banned on every server", refused.banned === true && (await enter(key1, await newTicket(A))).banned === true);
+ok("a banned player's character is not held", (await db.query(
+  "select held_by from public.game_characters where user_id = $1", [A])).rows[0].held_by === null);
+ok("saving cannot lift a ban", (await saveAnswer(key1, [{ user_id: A, data: { cash: 650, isBanned: false } }])).banned.length === 1
+  && (await db.query("select banned from public.game_characters where user_id = $1", [A])).rows[0].banned === true);
+await save(key1, [{ user_id: A, data: null, release: true }]);
+ok("any server can lift it", (await ban(key1, A, false)) === true && (await enter(key2, await newTicket(A))).banned === false);
+await save(key2, [{ user_id: A, data: null, release: true }]);
+ok("a ban can wait for an account that has not played", (await ban(key1, G, true)) === true
+  && (await enter(key1, await newTicket(G, true))).banned === true);
+await ban(key1, G, false);
+ok("banning nobody is refused quietly", (await ban(key1, "00000000-0000-0000-0000-000000000000", true)) === false);
+
+// progress a server could not send while the database was unreachable
+const recover = async (key, user, version, data) => (await as("anon", null,
+  "select public.game_character_recover($1, 'my-game', $2, $3, $4::jsonb) r", [key, user, version, JSON.stringify(data)])).rows[0].r;
+const stored = async (user) => (await db.query(
+  "select data, version::int v, held_by from public.game_characters where user_id = $1", [user])).rows[0];
+await enter(key1, await newTicket(A));
+const landed = await saveAnswer(key1, [{ user_id: A, data: { cash: 800 } }, { user_id: B, data: null }]);
+const knownA = landed.versions[A];
+ok("a save tells the server each character's version", knownA === (await stored(A)).v && landed.versions[B] === (await stored(B)).v);
+ok("a lost character has no version in the answer", (await saveAnswer(key2, [{ user_id: A, data: { cash: 1 } }])).versions[A] === undefined);
+await fails("handing back needs a key", "invalid_server_key", () => recover("a".repeat(64), A, knownA, { cash: 850 }));
+await fails("another game's key cannot hand back here", "invalid_server_key", () => recover(otherKey, A, knownA, { cash: 850 }));
+await fails("handing back needs a character", "bad_character", () => recover(key1, A, knownA, [1]));
+ok("a server hands back what it could not send", (await recover(key1, A, knownA, { cash: 850 })) === knownA + 1
+  && (await stored(A)).data.cash === 850);
+ok("handing back leaves the hold alone", (await stored(A)).held_by !== null);
+ok("the same copy is not taken twice", (await recover(key1, A, knownA, { cash: 1 })) === 0 && (await stored(A)).data.cash === 850);
+ok("another server cannot hand back a held character", (await recover(key2, A, knownA + 1, { cash: 2 })) === 0);
+// the hold runs out, another server plays and saves: the first server's old copy is refused
+await db.query("update public.game_characters set held_until = now() - interval '1 second' where user_id = $1", [A]);
+await enter(key2, await newTicket(A));
+await save(key2, [{ user_id: A, data: { cash: 900 }, release: true }]);
+ok("a copy older than another server's save is refused", (await recover(key1, A, knownA + 1, { cash: 3 })) === 0
+  && (await stored(A)).data.cash === 900);
+ok("a character nobody holds can be handed back", (await recover(key1, A, (await stored(A)).v, { cash: 950 })) > 0
+  && (await stored(A)).data.cash === 950 && (await stored(A)).held_by === null);
+ok("handing back for nobody is refused quietly", (await recover(key1, "00000000-0000-0000-0000-000000000000", 0, { cash: 1 })) === 0);
+
+// bans by player number, for a server that has no record of the player
+const banNo = async (key, number, banned) => (await as("anon", null,
+  "select public.game_character_set_ban_by_number($1, 'my-game', $2, $3) r", [key, number, banned])).rows[0].r;
+const numberA = first.player_number;
+await fails("banning by number needs a key", "invalid_server_key", () => banNo("a".repeat(64), numberA, true));
+await fails("another game's key cannot ban by number here", "invalid_server_key", () => banNo(otherKey, numberA, true));
+ok("a server bans a player by number", (await banNo(key2, numberA, true)) === true
+  && (await enter(key1, await newTicket(A))).banned === true);
+ok("and lifts the ban by number", (await banNo(key2, numberA, false)) === true
+  && (await db.query("select banned, banned_by from public.game_characters where user_id = $1", [A])).rows[0].banned === false);
+ok("a number nobody has is refused quietly", (await banNo(key1, 5, true)) === false);
+
+// tickets tied to the server they were made for
+const ticketFor = async (u, server) =>
+  (await as("authenticated", u, "select public.game_ticket_create('my-game', $1) t", [server])).rows[0].t;
+const enterFrom = async (key, t, local) =>
+  (await as("anon", null, "select public.game_character_enter($1, $2, 'my-game', $3) j", [key, t, local])).rows[0].j;
+const setAddresses = async (role, name, addresses) => (await as(role, null,
+  "select public.game_server_set_addresses('my-game', $1, $2::text[]) n", [name, addresses])).rows[0].n;
+const letGo = (key) => save(key, [{ user_id: A, data: null, release: true }]);
+ok("a server with no addresses takes any ticket, and says it wasn't checked",
+  (await enter(key1, await ticketFor(A, "anywhere.example.net:7777"))).address_checked === false);
+await letGo(key1);
+await fails("players cannot set a server's addresses", "permission denied", () =>
+  setAddresses("authenticated", "One", ["evil.example.net:7777"]));
+await fails("an address needs a port", "bad_address", () => setAddresses("service_role", "One", ["play.example.com"]));
+ok("the owner records a server's addresses", (await setAddresses("service_role", "One",
+  [" Play.Example.com:7777 ", "play.example.com:7770", ""])) === 1
+  && JSON.stringify((await db.query("select addresses from public.game_servers where name = 'One'")).rows[0].addresses.sort())
+    === JSON.stringify(["play.example.com:7770", "play.example.com:7777"]));
+ok("a server that isn't there changes nothing", (await setAddresses("service_role", "Nobody", ["a.example.com:1"])) === 0);
+const mine = await enter(key1, await ticketFor(A, "PLAY.example.com:7777"));
+ok("a ticket made for the server's address is taken", mine.user_id === A && mine.address_checked === true);
+ok("so is one for its other address", (await enter(key1, await ticketFor(A, "play.example.com:7770"))).user_id === A);
+const relayed = await ticketFor(A, "evil.example.net:7777");
+await fails("a ticket made for another server is refused", "ticket_for_another_server", () => enter(key1, relayed));
+await fails("saying the player is local doesn't change that", "ticket_for_another_server", () => enterFrom(key1, relayed, true));
+ok("the refused ticket is not spent", (await as("anon", null,
+  "select public.game_ticket_redeem($1, 'my-game') j", [relayed])).rows[0].j.user_id === A);
+await fails("a ticket made for no server is refused", "ticket_for_another_server", async () => enter(key1, await newTicket(A)));
+const local = await ticketFor(A, "127.0.0.1:7777");
+await fails("a local ticket from somewhere else is refused", "ticket_for_another_server", () => enter(key1, local));
+ok("a local ticket from the server's own machine is taken", (await enterFrom(key1, local, true)).user_id === A);
+await fails("an unknown ticket is still just invalid", "invalid_game_ticket", () => enter(key1, "0".repeat(64)));
+await letGo(key1);
+ok("a server without addresses still takes a ticket made for elsewhere",
+  (await enter(key2, await ticketFor(A, "play.example.com:7777"))).address_checked === false);
+await letGo(key2);
+await fails("players cannot read which address a ticket is for", "permission denied", () =>
+  as("authenticated", A, "select server from public.game_tickets"));
+
+await db.query("update public.game_servers set active = false where name = 'Two'");
+await fails("a switched-off server key stops working", "invalid_server_key", async () => enter(key2, await newTicket(G, true)));
+
+await fails("signed-out visitor cannot call rpc", "permission denied", () =>
+  as("anon", null, "select public.spend('diamonds', 1, 'x', 'anon-key-0001')"));
+
+// --- presence is for friends
+for (const column of ["last_seen_at", "current_product", "updated_at"]) {
+  await fails(`players cannot read ${column}`, "permission denied", () =>
+    as("authenticated", B, `select ${column} from public.profiles where id = $1`, [A]));
+}
+ok("players can still read names", (await as("authenticated", B,
+  "select id, username, display_name, avatar_url, created_at from public.profiles where username = 'Alice'")).rows[0]?.id === A);
+ok("own name can still be changed", (await as("authenticated", A,
+  "update public.profiles set display_name = 'Al' where id = $1 returning id, display_name", [A])).rows[0].display_name === "Al");
+
+// --- deleting an account
+const deleteAs = async (user, session) => {
+  await db.query("select set_config('request.jwt.claims', $1, false)", [JSON.stringify({ sub: user, session_id: session })]);
+  await db.exec("set role authenticated");
+  try {
+    return await db.query("select public.account_delete()");
+  } finally {
+    await db.exec("reset role");
+  }
+};
+const signIn = async (user, age) => (await db.query(
+  "insert into auth.sessions (user_id, created_at) values ($1, now() - $2::interval) returning id", [user, age])).rows[0].id;
+const userExists = async (user) => (await db.query("select 1 from auth.users where id = $1", [user])).rows.length === 1;
+const userCount = async () => (await db.query("select count(*)::int n from auth.users")).rows[0].n;
+
+const D = (await db.query("insert into auth.users (email) values ('d@x.test') returning id")).rows[0].id;
+const E = (await db.query("insert into auth.users (email) values ('e@x.test') returning id")).rows[0].id;
+await db.query("select public.wallet_apply($1, 'diamonds', 5, 'test', 'key-delete-0001')", [D]);
+await as("authenticated", D, "select public.save_put('my-game', 'default', '{}'::jsonb)");
+await as("authenticated", D, "select public.friend_request($1)", [E]);
+await as("authenticated", D, "select public.block_user($1)", [A]);
+await db.query("insert into public.game_characters (product_id, user_id, banned, banned_at, banned_until) values ('my-game', $1, true, now(), now() + interval '3 days')", [D]);
+
+await fails("signed-out visitor cannot delete", "permission denied", () =>
+  as("anon", null, "select public.account_delete()"));
+const oldSession = await signIn(D, "16 minutes");
+const othersSession = await signIn(E, "1 minute");
+await fails("an old sign-in cannot delete", "sign_in_again", () => deleteAs(D, oldSession));
+await fails("someone else's session does not count", "sign_in_again", () => deleteAs(D, othersSession));
+await fails("no session does not count", "sign_in_again", () => deleteAs(D, undefined));
+ok("refused deletes change nothing", await userExists(D));
+
+const usersBefore = await userCount();
+await deleteAs(D, await signIn(D, "1 minute"));
+ok("a fresh sign-in deletes only that account", !(await userExists(D)) && (await userCount()) === usersBefore - 1);
+const left = [];
+for (const { t, c } of (await db.query(
+  `select c.table_name t, c.column_name c
+   from information_schema.columns c join information_schema.tables t using (table_schema, table_name)
+   where c.table_schema = 'public' and c.data_type = 'uuid' and t.table_type = 'BASE TABLE'`)).rows) {
+  if ((await db.query(`select 1 from public."${t}" where "${c}" = $1`, [D])).rows.length) left.push(`${t}.${c}`);
+}
+ok("nothing of the account is left in any table", left.length === 0, left.join(", "));
+await deleteAs(D, undefined);
+ok("deleting twice is harmless", (await userCount()) === usersBefore - 1);
+const G2 = (await db.query("insert into auth.users (is_anonymous) values (true) returning id")).rows[0].id;
+await deleteAs(G2, undefined);
+ok("a guest can delete without signing in again", !(await userExists(G2)));
+
+// --- hand-off sessions
+const asSession = async (user, session, sql, params = [], anonymous = false) => {
+  await db.query("select set_config('request.jwt.claims', $1, false)",
+    [JSON.stringify({ sub: user, session_id: session, is_anonymous: anonymous })]);
+  await db.exec("set role authenticated");
+  try {
+    return await db.query(sql, params);
+  } finally {
+    await db.exec("reset role");
+  }
+};
+const H = (await db.query("insert into auth.users (email) values ('h@x.test') returning id")).rows[0].id;
+const stolen = await signIn(H, "3 days");
+const hCode = (await asSession(H, stolen,
+  "select public.handoff_create('my-game', $1, $2) c", [uri, challenge])).rows[0].c;
+const redeemed = (await as("service_role", null,
+  "select public.handoff_redeem($1, $2, $3) w", [hCode, verifier, uri])).rows[0].w;
+ok("redeeming says who and for which product", redeemed.user_id === H && redeemed.product_id === "my-game");
+await fails("a redeemed code is spent", "invalid_code", () =>
+  as("service_role", null, "select public.handoff_redeem($1, $2, $3)", [hCode, verifier, uri]));
+await fails("a client cannot redeem codes", "permission denied", () =>
+  as("authenticated", H, "select public.handoff_redeem($1, $2, $3)", [hCode, verifier, uri]));
+
+const handed = await signIn(H, "0 minutes");
+await fails("a client cannot mark sessions", "permission denied", () =>
+  asSession(H, handed, "select public.handoff_session_mark($1, $2, 'my-game')", [handed, H]));
+await fails("someone else's session cannot be marked", "unknown_session", () =>
+  as("service_role", null, "select public.handoff_session_mark($1, $2, 'my-game')", [handed, A]));
+await as("service_role", null, "select public.handoff_session_mark($1, $2, 'my-game')", [handed, H]);
+ok("a marked session counts as older than a day", (await db.query(
+  "select created_at < now() - interval '24 hours' o from auth.sessions where id = $1", [handed])).rows[0].o === true);
+ok("a session knows it came from a hand-off", (await asSession(H, handed,
+  "select public.is_handoff_session() h")).rows[0].h === true);
+ok("an ordinary session does not", (await asSession(H, stolen,
+  "select public.is_handoff_session() h")).rows[0].h === false);
+await fails("a hand-off session cannot delete the account", "sign_in_again", () => deleteAs(H, handed));
+// Even if the session's start had not been moved back
+await db.query("update auth.sessions set created_at = now() where id = $1", [handed]);
+await fails("... whatever its age", "sign_in_again", () => deleteAs(H, handed));
+await fails("a hand-off session cannot hand off again", "sign_in_again", () =>
+  asSession(H, handed, "select public.handoff_create('my-game', $1, $2)", [uri, challenge]));
+await fails("clients cannot read the marks", "permission denied", () =>
+  asSession(H, handed, "select * from public.handoff_sessions"));
+ok("the hand-off session still plays", typeof (await asSession(H, handed,
+  "select public.game_ticket_create('my-game') t")).rows[0].t === "string");
+ok("the account is still there", await userExists(H));
+await db.query("delete from auth.sessions where id = $1", [handed]);
+await db.query("update public.handoff_sessions set created_at = now() - interval '2 days' where session_id = $1", [handed]);
+const handed2 = await signIn(H, "0 minutes");
+await as("service_role", null, "select public.handoff_session_mark($1, $2, 'my-game')", [handed2, H]);
+ok("marks of ended sessions are cleared", (await db.query(
+  "select count(*)::int n from public.handoff_sessions where user_id = $1", [H])).rows[0].n === 1);
+
+// --- guests: smaller saves
+const G3 = (await db.query("insert into auth.users (is_anonymous) values (true) returning id")).rows[0].id;
+const guestSave = (slot, data) => as("authenticated", G3,
+  "select public.save_put('my-game', $1, $2::jsonb)", [slot, data], true);
+for (const slot of ["a", "b", "c"]) await guestSave(slot, "{}");
+await fails("a guest has three save slots", "too_many_slots", () => guestSave("d", "{}"));
+ok("a guest can still overwrite a slot", (await guestSave("a", '{"x":1}')).rows.length === 1);
+const big = JSON.stringify({ x: "y".repeat(300000) });
+await fails("a guest save over 256 KB is refused", "save_too_large", () => guestSave("a", big));
+ok("a member can save that much", (await as("authenticated", A,
+  "select public.save_put('my-game', 'big', $1::jsonb) v", [big])).rows[0].v === 1);
+for (let i = 0; i < 8; i++) await as("authenticated", A, "select public.save_put('my-game', $1, '{}'::jsonb)", [`m${i}`]);
+await fails("a member has ten save slots", "too_many_slots", () =>
+  as("authenticated", A, "select public.save_put('my-game', 'eleventh', '{}'::jsonb)"));
+
+// --- guests: unused accounts are deleted
+const guest = async (age) => (await db.query(
+  "insert into auth.users (is_anonymous, created_at) values (true, now() - $1::interval) returning id", [age])).rows[0].id;
+const idle = await guest("200 days");
+const recent = await guest("10 days");
+const seen = await guest("200 days");
+const playing = await guest("200 days");
+const refreshed = await guest("200 days");
+const oldMember = (await db.query(
+  "insert into auth.users (email, created_at) values ('old@x.test', now() - interval '900 days') returning id")).rows[0].id;
+await db.query("update public.profiles set last_seen_at = now() - interval '5 days' where id = $1", [seen]);
+await db.query("insert into public.game_characters (product_id, user_id) values ('my-game', $1)", [playing]);
+await db.query("insert into auth.sessions (user_id, created_at, updated_at) values ($1, now() - interval '200 days', now() - interval '1 day')", [refreshed]);
+await fails("a client cannot purge guests", "permission denied", () =>
+  as("authenticated", A, "select public.guests_purge(90)"));
+await fails("the purge refuses a short age", "bad_days", () =>
+  as("service_role", null, "select public.guests_purge(1)"));
+const purged = (await as("service_role", null, "select public.guests_purge(90) n")).rows[0].n;
+ok("only the unused guest is deleted", purged === 1 && !(await userExists(idle)), `(${purged})`);
+ok("guests in use and members are kept",
+  (await userExists(recent)) && (await userExists(seen)) && (await userExists(playing))
+  && (await userExists(refreshed)) && (await userExists(oldMember)) && (await userExists(G3)));
+
+// --- rewards need a limit
+await fails("a reward needs a cooldown or a daily limit", "rewards_limited", () => db.query(
+  "insert into public.rewards (id, product_id, currency_id, amount) values ('my-game:free', 'my-game', 'my-game:coins', 5)"));
+ok("a daily limit alone is enough", (await db.query(
+  `insert into public.rewards (id, product_id, currency_id, amount, daily_limit)
+   values ('my-game:daily', 'my-game', 'my-game:coins', 5, 1) returning id`)).rows.length === 1);
+await db.exec("alter table public.rewards disable trigger all; alter table public.rewards drop constraint rewards_limited");
+await db.query("insert into public.rewards (id, product_id, currency_id, amount) values ('my-game:legacy', 'my-game', 'my-game:coins', 5)");
+await fails("a stored reward with no limit cannot be claimed", "reward_has_no_limit", () =>
+  as("authenticated", A, "select public.claim_reward('my-game:legacy', 'reward-legacy-1')"));
+
+// --- switching a server key off
+const setActive = (role, name, active) => as(role, null,
+  "select public.game_server_set_active('my-game', $1, $2) n", [name, active]);
+const offKey = (await as("service_role", null, "select public.game_server_register('my-game', 'Leaky') k")).rows[0].k;
+const banAs = (key) => as("anon", null,
+  "select public.game_character_set_ban($1, 'my-game', $2, false) b", [key, A]);
+ok("the key works while it is on", (await banAs(offKey)).rows[0].b === true);
+const leakyId = (await db.query("select id from public.game_servers where name = 'Leaky'")).rows[0].id;
+await db.query(`update public.game_characters set held_by = $1, held_until = now() + interval '90 seconds'
+                where product_id = 'my-game' and user_id = $2`, [leakyId, A]);
+await fails("a client cannot switch a server off", "permission denied", () => setActive("authenticated", "Leaky", false));
+ok("the owner switches it off", (await setActive("service_role", "Leaky", false)).rows[0].n === 1);
+await fails("a switched-off key is refused", "invalid_server_key", () => banAs(offKey));
+ok("the characters it held are let go", (await db.query(
+  "select held_by from public.game_characters where product_id = 'my-game' and user_id = $1", [A])).rows[0].held_by === null);
+ok("a server that isn't there changes nothing", (await setActive("service_role", "Nobody", false)).rows[0].n === 0);
+ok("and it can be switched back on", (await setActive("service_role", "Leaky", true)).rows[0].n === 1
+  && (await banAs(offKey)).rows[0].b === true);
+
+// --- Steam OpenID nonces (website "Sign in through Steam")
+const claimNonce = (role, nonce) =>
+  as(role, null, "select public.steam_openid_nonce_claim($1) c", [nonce]).then((r) => r.rows[0].c);
+const steamNonce = "2026-12-10T12:00:00Zabc123";
+ok("a new Steam nonce is claimed", (await claimNonce("service_role", steamNonce)) === true);
+ok("the same Steam nonce is refused the second time", (await claimNonce("service_role", steamNonce)) === false);
+ok("an empty Steam nonce is refused", (await claimNonce("service_role", "")) === false);
+ok("an over-long Steam nonce is refused", (await claimNonce("service_role", "x".repeat(256))) === false);
+await fails("a visitor cannot claim Steam nonces", "permission denied", () => claimNonce("anon", "2026-12-10T12:00:01Zz"));
+await fails("a member cannot claim Steam nonces", "permission denied", () =>
+  as("authenticated", A, "select public.steam_openid_nonce_claim('2026-12-10T12:00:02Zz')"));
+await fails("a member cannot read Steam nonces", "permission denied", () =>
+  as("authenticated", A, "select * from public.steam_openid_nonces"));
+await db.query("update public.steam_openid_nonces set used_at = now() - interval '2 hours' where nonce = $1", [steamNonce]);
+await claimNonce("service_role", "2026-12-10T12:00:03Zfresh");
+ok("old Steam nonces are cleared out", (await db.query(
+  "select count(*)::int n from public.steam_openid_nonces where nonce = $1", [steamNonce])).rows[0].n === 0);
+
+// --- Tomato Toss's board (monteworks.com)
+const tossChallenge = createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url");
+const tossPage = "https://monteworks.com/assets/play/tomato-toss/signed-in.html";
+ok("Tomato Toss signs in on its own page", typeof (await as("authenticated", A,
+  "select public.handoff_create('tomato-toss', $1, $2) c", [tossPage, tossChallenge])).rows[0].c === "string");
+ok("and on www too", (await db.query("select public.redirect_allowed('tomato-toss', $1) r",
+  ["https://www.monteworks.com/assets/play/tomato-toss/signed-in.html"])).rows[0].r === true);
+for (const bad of ["https://monteworks.com/", "https://monteworks.com/assets/play/tomato-toss/signed-in.html?x=1",
+  "https://monteworks.com.evil.test/assets/play/tomato-toss/signed-in.html", "http://127.0.0.1:8090/assets/play/tomato-toss/signed-in.html"]) {
+  await fails(`Tomato Toss refuses ${bad}`, "redirect_not_allowed", () =>
+    as("authenticated", A, "select public.handoff_create('tomato-toss', $1, $2)", [bad, tossChallenge]));
+}
+const tossTicket = (await as("authenticated", A, "select public.game_ticket_create('tomato-toss') t")).rows[0].t;
+const tossWho = (await as("anon", null, "select public.game_ticket_redeem($1, 'tomato-toss') w", [tossTicket])).rows[0].w;
+ok("the scoreboard learns the account from a Tomato Toss ticket", tossWho.user_id === A && tossWho.is_guest === false);
+await as("authenticated", A, "update public.profiles set display_name = 'Alice Tosser' where id = $1", [A]);
+const gone = "00000000-0000-4000-8000-000000000000";
+const named = (await as("anon", null, "select * from public.scoreboard_names($1::uuid[])", [[A, B, gone]])).rows;
+const alice = named.find((n) => n.id === A);
+ok("scoreboard names come back for accounts", named.length === 2 && alice?.username === "Alice"
+  && alice?.display_name === "Alice Tosser" && alice?.is_guest === false);
+ok("an account that's gone isn't returned", !named.some((n) => n.id === gone));
+const many = Array.from({ length: 250 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
+await db.query("insert into auth.users (id, email) select unnest($1::uuid[]), null", [many]);
+ok("at most 200 ids a call", (await as("anon", null,
+  "select count(*)::int n from public.scoreboard_names($1::uuid[])", [many])).rows[0].n === 200);
+await fails("names can't be written through it", "permission denied", () =>
+  as("anon", null, "update public.profiles set display_name = 'x' where id = $1", [A]));
+
+// --- the Monteworks website (monteworks.com)
+const sitePage = "https://monteworks.com/assets/live/signed-in.html";
+ok("the website signs in on its own page", typeof (await as("authenticated", A,
+  "select public.handoff_create('monteworks', $1, $2) c", [sitePage, tossChallenge])).rows[0].c === "string");
+for (const bad of ["https://monteworks.com/assets/play/tomato-toss/signed-in.html", "https://monteworks.com/assets/live/top.html",
+  "https://evil.test/assets/live/signed-in.html"]) {
+  await fails(`the website refuses ${bad}`, "redirect_not_allowed", () =>
+    as("authenticated", A, "select public.handoff_create('monteworks', $1, $2)", [bad, tossChallenge]));
+}
+const W1 = (await db.query("insert into auth.users (email) values ('w1@x.test') returning id")).rows[0].id;
+const W2 = (await db.query("insert into auth.users (email) values ('w2@x.test') returning id")).rows[0].id;
+await as("authenticated", W2, "select public.heartbeat('monteworks')");
+await as("authenticated", W1, "select public.friend_request($1)", [W2]);
+await as("authenticated", W2, "select public.friend_respond($1, true)", [W1]);
+const seenB = (await as("authenticated", W1, "select * from public.friends_list()")).rows.find((f) => f.user_id === W2);
+ok("a friend on the website shows as in monteworks", seenB?.online === true && seenB?.current_product === "monteworks");
+ok("its name reads as monteworks.com", (await as("anon", null, "select name from public.products where id = 'monteworks'")).rows[0]?.name === "monteworks.com");
+
+// --- websites give way to a game that's still reporting
+const where = async (who) => (await db.query("select current_product p, last_seen_at s from public.profiles where id = $1", [who])).rows[0];
+await as("authenticated", W2, "select public.heartbeat('my-game')");
+ok("a game takes over from the website at once", (await where(W2)).p === "my-game");
+const gameSeen = (await where(W2)).s;
+await as("authenticated", W2, "select public.heartbeat('monteworks')");
+ok("the website gives way while the game is reporting", (await where(W2)).p === "my-game"
+  && (await where(W2)).s.getTime() === gameSeen.getTime());
+const seenInGame = (await as("authenticated", W1, "select * from public.friends_list()")).rows.find((f) => f.user_id === W2);
+ok("so friends see the game", seenInGame?.online === true && seenInGame?.current_product === "my-game");
+await db.query("update public.profiles set last_seen_at = now() - interval '100 seconds' where id = $1", [W2]);
+await as("authenticated", W2, "select public.heartbeat('monteworks')");
+ok("once the game stops, the website takes over", (await where(W2)).p === "monteworks");
+await db.query("insert into public.products (id, name, is_website) values ('other-site', 'other site', true)");
+await as("authenticated", W2, "select public.heartbeat('other-site')");
+ok("one website may take over from another", (await where(W2)).p === "other-site");
+await as("authenticated", W2, "select public.heartbeat('my-game')");
+await as("authenticated", W2, "select public.heartbeat()");
+ok("a report with no product still counts (games that don't say which)", (await where(W2)).p === null);
+ok("only monteworks is a website so far", (await db.query("select string_agg(id, ',' order by id) w from public.products where is_website")).rows[0].w === "monteworks,other-site");
+const marked = await as("authenticated", W2, "update public.products set is_website = true where id = 'my-game'").catch(() => ({ affectedRows: 0 }));
+ok("players can't mark a product as a website", marked.affectedRows === 0
+  && (await db.query("select is_website w from public.products where id = 'my-game'")).rows[0].w === false);
+
+// --- friends see when a friend was last around
+const L1 = (await db.query("insert into auth.users (email) values ('l1@x.test') returning id")).rows[0].id;
+const L2 = (await db.query("insert into auth.users (email) values ('l2@x.test') returning id")).rows[0].id;
+const friendOf = async (me, other) => (await as("authenticated", me, "select * from public.friends_list()")).rows.find((f) => f.user_id === other);
+await as("authenticated", L2, "select public.heartbeat('my-game')");
+await as("authenticated", L1, "select public.friend_request($1)", [L2]);
+ok("a pending request shows no last seen time, either way", (await friendOf(L1, L2)).last_seen_at === null
+  && (await friendOf(L2, L1)).last_seen_at === null);
+await as("authenticated", L2, "select public.friend_respond($1, true)", [L1]);
+ok("a friend who never reported has no last seen time", (await friendOf(L2, L1)).last_seen_at === null);
+await db.query("update public.profiles set last_seen_at = now() - interval '3 hours' where id = $1", [L2]);
+const longGone = await friendOf(L1, L2);
+ok("an offline friend shows when they were last seen", longGone.online === false && longGone.current_product === null
+  && Math.abs(Date.now() - longGone.last_seen_at.getTime() - 3 * 3600e3) < 60e3);
+await fails("signed-out visitors still can't list friends", "permission denied", () =>
+  as("anon", null, "select * from public.friends_list()"));
+
+// --- public profile pages are opt-in
+const page = async (name, role = "anon", who = null) =>
+  (await as(role, who, "select public.public_profile($1) p", [name])).rows[0].p;
+ok("a profile is private until its owner says otherwise", (await page("Alice")) === null);
+ok("another player can't make it public", (await as("authenticated", B,
+  "update public.profiles set is_public = true where id = $1", [A])).affectedRows === 0 && (await page("Alice")) === null);
+await as("authenticated", A, "update public.profiles set is_public = true where id = $1", [A]);
+const alicePage = await page("alice");
+ok("a public profile opens for signed-out visitors, whatever the capitals", alicePage?.id === A && alicePage.username === "Alice"
+  && alicePage.display_name === "Alice Tosser" && typeof alicePage.member_since === "string");
+ok("and for signed-in ones", (await page("Alice", "authenticated", B))?.id === A);
+ok("it lists the games played", alicePage.games.length === 1 && alicePage.games[0].id === "my-game" && alicePage.games[0].name === "My Game");
+const aliceRank = alicePage.ranks.find((r) => r.leaderboard === "my-game:high-score");
+ok("and the place on each leaderboard", alicePage.ranks.length === 1 && aliceRank.score === 100 && aliceRank.rank === 2
+  && aliceRank.product === "My Game");
+await db.query("update public.profiles set last_seen_at = now() - interval '1 hour' where id = $1", [A]);
+const away = await page("Alice");
+ok("offline shows no game", away.online === false && away.current_product === null);
+await as("authenticated", A, "select public.heartbeat('my-game')");
+const here = await page("Alice");
+ok("online shows the game", here.online === true && here.current_product.id === "my-game" && here.current_product.name === "My Game");
+ok("nothing private is on the page", Object.keys(here).sort().join() ===
+  "avatar_url,current_product,display_name,games,id,member_since,online,ranks,username");
+ok("a username nobody has gives nothing", (await page("nobody_here")) === null && (await page(null)) === null);
+await as("authenticated", G, "update public.profiles set username = 'Guesty', is_public = true where id = $1", [G], true);
+ok("a guest never gets a page", (await page("Guesty")) === null);
+ok("signed-in players can read the switch", (await as("authenticated", B,
+  "select is_public from public.profiles where id = $1", [A])).rows[0].is_public === true);
+await fails("signed-out visitors still can't read the profiles table", "permission denied", () =>
+  as("anon", null, "select username from public.profiles"));
+await as("authenticated", A, "update public.profiles set is_public = false where id = $1", [A]);
+ok("switching it off takes the page down", (await page("Alice")) === null);
+
+// --- the daily login reward
+const before = await bal(L1, "diamonds");
+const paid = (await as("authenticated", L1, "select public.claim_reward('monteworks:daily-login', 'daily-key-0001') b")).rows[0].b;
+ok("the daily reward pays 10 diamonds", Number(paid) === before + 10 && (await bal(L1, "diamonds")) === before + 10);
+await fails("only once a day", "reward_limit_reached", () =>
+  as("authenticated", L1, "select public.claim_reward('monteworks:daily-login', 'daily-key-0002')"));
+ok("the player can see today's claim", (await as("authenticated", L1,
+  "select claimed_at from public.reward_claims where reward_id = 'monteworks:daily-login' and claimed_at >= date_trunc('day', now())")).rows.length === 1);
+await db.query("update public.reward_claims set claimed_at = claimed_at - interval '1 day' where user_id = $1 and reward_id = 'monteworks:daily-login'", [L1]);
+await as("authenticated", L1, "select public.claim_reward('monteworks:daily-login', 'daily-key-0003')");
+ok("and again the next day", (await bal(L1, "diamonds")) === before + 20);
+await fails("signed-out visitors can't claim it", "permission denied", () =>
+  as("anon", null, "select public.claim_reward('monteworks:daily-login', 'daily-key-0004')"));
+
+// --- signed-in deviceRows
+const DV = (await db.query("insert into auth.users (email) values ('d@x.test') returning id")).rows[0].id;
+const device = async (agent, ip, age = "0 minutes") => (await db.query(
+  "insert into auth.sessions (user_id, created_at, user_agent, ip) values ($1, now() - $2::interval, $3, $4) returning id",
+  [DV, age, agent, ip])).rows[0].id;
+const thisOne = await device("Mozilla/5.0 (Windows NT 10.0) Firefox/162.0", "203.0.113.7", "3 hours");
+const gamePc = await device("UnityPlayer/7000.0.0a23 (UnityWebRequest/1.0)", "203.0.113.8", "2 days");
+const viaSteam = await device("Deno/2.1.4 (variant; SupabaseEdgeRuntime/1.79.1)", "198.51.100.1", "5 days");
+const viaSite = await device(null, "198.51.100.2", "6 days");
+const handedD = await device("Deno/2.1.4 (variant; SupabaseEdgeRuntime/1.79.1)", "198.51.100.1");
+await as("service_role", null, "select public.handoff_session_mark($1, $2, 'tomato-toss')", [handedD, DV]);
+await db.query("update auth.sessions set refreshed_at = (now() - interval '10 minutes') at time zone 'utc' where id = $1", [gamePc]);
+await db.query("insert into auth.sessions (user_id, not_after) values ($1, now() - interval '1 hour')", [DV]);
+const otherUsers = await signIn(A, "0 minutes");
+const deviceRows = (await asSession(DV, thisOne, "select * from public.sessions_list()")).rows;
+const deviceRow = (id) => deviceRows.find((d) => d.id === id);
+ok("a player sees their own live sessions and no one else's", deviceRows.length === 5 && !deviceRow(otherUsers));
+ok("the one in use is marked", deviceRows.filter((d) => d.is_current).length === 1 && deviceRow(thisOne).is_current === true);
+ok("a device that talks to Auth itself shows its address", deviceRow(thisOne).ip === "203.0.113.7" && deviceRow(gamePc).ip === "203.0.113.8"
+  && deviceRow(gamePc).user_agent.startsWith("UnityPlayer/"));
+ok("a session made by our servers shows no address", deviceRow(viaSteam).ip === null && deviceRow(viaSite).ip === null && deviceRow(handedD).ip === null);
+ok("a hand-off session names its product and its real start", deviceRow(handedD).product_id === "tomato-toss"
+  && Date.now() - deviceRow(handedD).signed_in_at.getTime() < 60e3 && deviceRow(thisOne).product_id === null);
+ok("last active is the latest renewal", Math.abs(Date.now() - deviceRow(gamePc).last_active_at.getTime() - 600e3) < 60e3
+  && Math.abs(Date.now() - deviceRow(thisOne).last_active_at.getTime() - 3 * 3600e3) < 60e3);
+ok("most recently active first", deviceRows[0].id === handedD && deviceRows[1].id === gamePc);
+await fails("a hand-off session can't list the others", "sign_in_again", () => asSession(DV, handedD, "select * from public.sessions_list()"));
+await fails("or end one", "sign_in_again", () => asSession(DV, handedD, "select public.session_end($1)", [gamePc]));
+await fails("or end them all", "sign_in_again", () => asSession(DV, handedD, "select public.sessions_end_others()"));
+await fails("signed-out visitors can't list sessions", "permission denied", () => as("anon", null, "select * from public.sessions_list()"));
+ok("someone else's session can't be endedCount", (await asSession(DV, thisOne, "select public.session_end($1) e", [otherUsers])).rows[0].e === false
+  && (await db.query("select count(*)::int n from auth.sessions where id = $1", [otherUsers])).rows[0].n === 1);
+await fails("the session in use isn't endedCount this way", "current_session", () => asSession(DV, thisOne, "select public.session_end($1)", [thisOne]));
+ok("one device can be signed out", (await asSession(DV, thisOne, "select public.session_end($1) e", [gamePc])).rows[0].e === true
+  && (await db.query("select count(*)::int n from auth.sessions where id = $1", [gamePc])).rows[0].n === 0);
+await fails("ending the rest needs a session to keep", "sign_in_again", () => as("authenticated", DV, "select public.sessions_end_others()"));
+const endedCount = (await asSession(DV, thisOne, "select public.sessions_end_others() n")).rows[0].n;
+const leftOver = (await db.query("select id from auth.sessions where user_id = $1", [DV])).rows;
+ok("sign out everywhere else keeps only this one", endedCount === 4 && leftOver.length === 1 && leftOver[0].id === thisOne
+  && (await db.query("select count(*)::int n from public.handoff_sessions where user_id = $1", [DV])).rows[0].n === 0);
+ok("and leaves other players alone", (await db.query("select count(*)::int n from auth.sessions where id = $1", [otherUsers])).rows[0].n === 1);
+
+// --- cross-game unlocks
+ok("what was already played is written down", (await db.query(
+  "select count(*)::int n from public.product_plays where user_id = $1 and product_id = 'my-game'", [A])).rows[0].n === 1);
+const U = (await db.query("insert into auth.users (email) values ('u@x.test') returning id")).rows[0].id;
+const U2 = (await db.query("insert into auth.users (email) values ('u2@x.test') returning id")).rows[0].id;
+await db.exec(`
+  insert into public.products (id, name) values ('game-two', 'Game Two');
+  insert into public.skus (id, product_id, kind, name) values
+    ('game-two:hat', 'game-two', 'item', 'Hat'), ('game-two:cape', 'game-two', 'item', 'Cape'),
+    ('game-two:crown', 'game-two', 'item', 'Crown'), ('game-two:old', 'game-two', 'item', 'Old'),
+    ('game-two:pack', 'game-two', 'currency_pack', 'Pack');
+  update public.skus set grants_currency = 'diamonds', grants_amount = 999, repeatable = true where id = 'game-two:pack';
+  update public.skus set active = false where id = 'game-two:old';
+  insert into public.unlock_rules (sku_id, requires_product) values ('game-two:hat', 'my-game'), ('game-two:old', 'my-game'), ('game-two:pack', 'my-game');
+  insert into public.unlock_rules (sku_id, requires_sku) values ('game-two:cape', 'game-two:hat');
+  insert into public.unlock_rules (sku_id, requires_product, requires_sku) values ('game-two:crown', 'game-two', 'game-two:cape');
+`);
+const owned = async (who) => (await as("authenticated", who,
+  "select sku_id, source from public.entitlements where sku_id like 'game-two:%' order by sku_id")).rows.map((e) => e.sku_id).join();
+const plays = async (who) => (await as("authenticated", who, "select product_id from public.product_plays order by 1")).rows.map((r) => r.product_id).join();
+ok("nothing is unlocked before playing", (await as("authenticated", U, "select public.claim_unlocks() u")).rows[0].u.length === 0 && (await owned(U)) === "");
+await as("authenticated", U, "select public.heartbeat('monteworks')");
+ok("a website isn't a game played", (await plays(U)) === "");
+await as("authenticated", U, "select public.heartbeat('my-game')");
+ok("the first report from a game writes the play down", (await plays(U)) === "my-game");
+ok("and unlocks what it earns, and what that earns in turn", (await owned(U)) === "game-two:cape,game-two:hat");
+ok("an unlock says it was one", (await as("authenticated", U,
+  "select source from public.entitlements where sku_id = 'game-two:hat'")).rows[0].source === "unlock");
+ok("no currency and nothing switched off is handed out", (await bal(U, "diamonds")) === 0);
+const firstPlay = (await db.query("select first_played_at t from public.product_plays where user_id = $1", [U])).rows[0].t;
+await as("authenticated", U, "select public.heartbeat('my-game')");
+ok("later reports change nothing", (await db.query("select first_played_at t from public.product_plays where user_id = $1", [U])).rows[0].t.getTime() === firstPlay.getTime());
+await as("authenticated", U, "select public.heartbeat('game-two')");
+ok("a rule with two needs waits for both", (await owned(U)) === "game-two:cape,game-two:crown,game-two:hat");
+await as("authenticated", U2, "select public.heartbeat('game-two')");
+ok("playing only the second game unlocks none of it", (await owned(U2)) === "");
+await as("service_role", null, "select public.grant_sku($1, 'game-two:cape', 'grant-cape-0001')", [U2]);
+const claimed = (await as("authenticated", U2, "select public.claim_unlocks() u")).rows[0].u;
+ok("owning an item unlocks the next when claimed", claimed.join() === "game-two:crown" && (await owned(U2)) === "game-two:cape,game-two:crown");
+ok("claiming again gives nothing new", (await as("authenticated", U2, "select public.claim_unlocks() u")).rows[0].u.length === 0);
+await fails("players can't write plays", "permission denied", () =>
+  as("authenticated", U2, "insert into public.product_plays (user_id, product_id) values ($1, 'my-game')", [U2]));
+await fails("or rules", "permission denied", () =>
+  as("authenticated", U2, "insert into public.unlock_rules (sku_id, requires_product) values ('game-two:hat', 'game-two')"));
+await fails("or hand themselves unlocks as someone else", "permission denied", () =>
+  as("authenticated", U2, "select public.unlocks_grant($1)", [U]));
+ok("players see only their own plays", (await as("authenticated", U2, "select * from public.product_plays")).rows.every((r) => r.user_id === U2));
+ok("anyone can read the rules", (await as("anon", null, "select count(*)::int n from public.unlock_rules")).rows[0].n === 5);
+await fails("signed-out visitors can't claim", "permission denied", () => as("anon", null, "select public.claim_unlocks()"));
+await as("authenticated", U, "update public.profiles set username = 'Unlocker', is_public = true where id = $1", [U]);
+ok("a public profile lists every game seen in", (await page("Unlocker")).games.map((g) => g.id).join() === "game-two,my-game");
+await db.exec("delete from public.unlock_rules");
+
+// --- bans end, say why, and can be appealed
+{
+const banKey = (await as("service_role", null, "select public.game_server_register('my-game', 'Bans') k")).rows[0].k;
+const P = (await db.query("insert into auth.users (email) values ('p@x.test') returning id")).rows[0].id;
+const banFor = async (user, banned, hours = null, reason = null, note = null) => (await as("anon", null,
+  "select public.game_character_set_ban($1, 'my-game', $2, $3, $4, $5, $6) r", [banKey, user, banned, hours, reason, note])).rows[0].r;
+const banRow = async (user) => (await db.query(
+  "select c.banned, c.banned_at, c.banned_until, c.ban_reason, n.note ban_note from public.game_characters c left join public.game_ban_notes n using (product_id, user_id) where c.product_id = 'my-game' and c.user_id = $1", [user])).rows[0];
+const hoursLeft = (r) => (r.banned_until.getTime() - Date.now()) / 3600e3;
+await as("anon", null, "select public.game_character_set_ban($1, 'my-game', $2, true)", [banKey, P]);
+ok("a ban with no length lasts 3 days", Math.abs(hoursLeft(await banRow(P)) - 72) < 0.1);
+await banFor(P, false);
+const cleared = await banRow(P);
+ok("lifting a ban clears what it carried", cleared.banned === false && cleared.banned_until === null && cleared.banned_at === null);
+await banFor(P, true, 12, "  Cheating  ", "seen by two mods");
+const twelve = await banRow(P);
+ok("a ban carries its length, reason and note", Math.abs(hoursLeft(twelve) - 12) < 0.1 && twelve.ban_reason === "Cheating" && twelve.ban_note === "seen by two mods");
+await fails("no ban is longer than 45 days", "ban_too_long", () => banFor(P, true, 1081));
+await fails("or shorter than an hour", "bad_ban", () => banFor(P, true, 0));
+await fails("a reason has a length limit", "bad_ban", () => banFor(P, true, 12, "x".repeat(201)));
+await banFor(P, true, 1080);
+const longest = await banRow(P);
+ok("banning again moves the end and keeps the start and reason", Math.abs(hoursLeft(longest) - 1080) < 0.1
+  && longest.banned_at.getTime() === twelve.banned_at.getTime() && longest.ban_reason === "Cheating" && longest.ban_note === "seen by two mods");
+await db.query("update public.game_characters set banned_at = banned_at - interval '10 days', banned_until = now() + interval '1 day' where user_id = $1 and product_id = 'my-game'", [P]);
+await banFor(P, true, 1080);
+ok("the end is never more than 45 days after the start", Math.abs(hoursLeft(await banRow(P)) - 35 * 24) < 0.1);
+await fails("the table itself refuses a ban with no end", "game_characters_ban_ends", () =>
+  db.query("update public.game_characters set banned_until = null where user_id = $1 and product_id = 'my-game'", [P]));
+const enterBans = async (user) => (await as("anon", null, "select public.game_character_enter($1, $2, 'my-game') e",
+  [banKey, (await as("authenticated", user, "select public.game_ticket_create('my-game') t")).rows[0].t])).rows[0].e;
+const refusedP = await enterBans(P);
+ok("entering says until when and why", refusedP.banned === true && refusedP.ban_reason === "Cheating" && typeof refusedP.banned_until === "string");
+const savedP = (await as("anon", null, "select public.game_characters_save($1, 'my-game', $2::jsonb) s",
+  [banKey, JSON.stringify([{ user_id: P, data: null }])])).rows[0].s;
+ok("so does saving", savedP.banned.length === 1 && savedP.bans[P].reason === "Cheating" && typeof savedP.bans[P].until === "string");
+
+const mine = (await as("authenticated", P, "select * from public.my_bans()")).rows;
+ok("a player sees their ban and its reason", mine.length === 1 && mine[0].product_id === "my-game" && mine[0].reason === "Cheating" && mine[0].appeal_status === null);
+await fails("but not the owner's note", "permission denied", () =>
+  as("authenticated", P, "select note from public.game_ban_notes"));
+ok("their character is still theirs to read", (await as("authenticated", P,
+  "select * from public.game_characters")).rows[0].ban_reason === "Cheating");
+ok("nobody else sees it", (await as("authenticated", B, "select * from public.my_bans()")).rows.length === 0);
+await fails("only a banned player can appeal", "not_banned", () => as("authenticated", B, "select public.ban_appeal('my-game', 'please')"));
+await fails("an appeal needs words", "bad_appeal", () => as("authenticated", P, "select public.ban_appeal('my-game', '   ')"));
+await fails("and not too many", "bad_appeal", () => as("authenticated", P, "select public.ban_appeal('my-game', $1)", ["x".repeat(1001)]));
+const appealId = (await as("authenticated", P, "select public.ban_appeal('my-game', 'It was my brother.') a")).rows[0].a;
+await fails("one appeal per ban", "already_appealed", () => as("authenticated", P, "select public.ban_appeal('my-game', 'Again.')"));
+ok("the appeal shows beside the ban", (await as("authenticated", P, "select * from public.my_bans()")).rows[0].appeal_status === "open");
+await fails("players can't answer appeals", "permission denied", () =>
+  as("authenticated", P, "select public.ban_appeal_answer($1, true)", [appealId]));
+await fails("or write them directly", "permission denied", () =>
+  as("authenticated", P, "update public.ban_appeals set status = 'accepted'"));
+ok("players read only their own appeals", (await as("authenticated", B, "select * from public.ban_appeals")).rows.length === 0);
+await as("service_role", null, "select public.ban_appeal_answer($1, false, 'The logs say otherwise.')", [appealId]);
+const refusedAppeal = (await as("authenticated", P, "select * from public.my_bans()")).rows[0];
+ok("a refused appeal leaves the ban and shows the answer", refusedAppeal.appeal_status === "refused" && refusedAppeal.appeal_answer === "The logs say otherwise.");
+await fails("an answered appeal can't be answered again", "no_open_appeal", () =>
+  as("service_role", null, "select public.ban_appeal_answer($1, true)", [appealId]));
+
+await banFor(P, false);
+await banFor(P, true, 24, "Spam");
+const appeal2 = (await as("authenticated", P, "select public.ban_appeal('my-game', 'Sorry.') a")).rows[0].a;
+ok("a new ban can be appealed afresh", appeal2 !== appealId);
+await as("service_role", null, "select public.ban_appeal_answer($1, true, 'OK, lifted.')", [appeal2]);
+ok("accepting an appeal lifts the ban", (await banRow(P)).banned === false && (await enterBans(P)).banned === false
+  && (await as("authenticated", P, "select status, answer from public.ban_appeals where id = $1", [appeal2])).rows[0].status === "accepted");
+await as("anon", null, "select public.game_characters_save($1, 'my-game', $2::jsonb)", [banKey, JSON.stringify([{ user_id: P, data: null, release: true }])]);
+
+await banFor(P, true, 24);
+const appeal3 = (await as("authenticated", P, "select public.ban_appeal('my-game', 'Hello?') a")).rows[0].a;
+await banFor(P, false);
+ok("a server lifting the ban closes its open appeal", (await db.query("select status from public.ban_appeals where id = $1", [appeal3])).rows[0].status === "accepted");
+
+await banFor(P, true, 2);
+await db.query("update public.game_characters set banned_at = now() - interval '3 hours', banned_until = now() - interval '1 hour' where user_id = $1 and product_id = 'my-game'", [P]);
+const after = await enterBans(P);
+ok("a ban that has ended is no ban", after.banned === false && after.banned_until === null
+  && (await as("authenticated", P, "select * from public.my_bans()")).rows.length === 0);
+await fails("and can't be appealed", "not_banned", () => as("authenticated", P, "select public.ban_appeal('my-game', 'Late.')"));
+await as("anon", null, "select public.game_characters_save($1, 'my-game', $2::jsonb)", [banKey, JSON.stringify([{ user_id: P, data: null, release: true }])]);
+await banFor(P, true, 6, "Again");
+const fresh = await banRow(P);
+ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.getTime() < 60e3 && Math.abs(hoursLeft(fresh) - 6) < 0.1 && fresh.ban_note === null);
+}
+
+// --- download my data
+{
+  const X = (await db.query("insert into auth.users (email) values ('x@x.test') returning id")).rows[0].id;
+  const Y = (await db.query("insert into auth.users (email) values ('y@x.test') returning id")).rows[0].id;
+  const xSession = (await db.query("insert into auth.sessions (user_id, user_agent, ip) values ($1, 'Mozilla/5.0 Firefox', '203.0.113.9') returning id", [X])).rows[0].id;
+  await db.query("insert into auth.identities (user_id, provider, identity_data) values ($1, 'email', '{\"email\":\"x@x.test\"}')", [X]);
+  await as("authenticated", X, "update public.profiles set username = 'Exporter' where id = $1", [X]);
+  await as("authenticated", Y, "update public.profiles set username = 'Other' where id = $1", [Y]);
+  await as("authenticated", X, "select public.heartbeat('my-game')");
+  await as("authenticated", X, "select public.claim_reward('monteworks:daily-login', 'export-key-0001')");
+  await as("authenticated", X, "select public.save_put('my-game', 'default', '{\"level\":4}'::jsonb)");
+  await as("authenticated", X, "select public.submit_score('my-game:high-score', 42)");
+  await as("authenticated", X, "select public.friend_request($1)", [Y]);
+  await as("authenticated", Y, "select public.wallet_apply($1, 'diamonds', 1, 'x', 'never-0000001')", [Y]).catch(() => {});
+  await as("service_role", null, "select public.wallet_apply($1, 'diamonds', 77, 'test', 'export-other-01')", [Y]);
+  const key = (await as("service_role", null, "select public.game_server_register('my-game', 'Export') k")).rows[0].k;
+  await as("anon", null, "select public.game_character_set_ban($1, 'my-game', $2, true, 5, 'Rude', 'private words')", [key, X]);
+  await as("authenticated", X, "select public.ban_appeal('my-game', 'Sorry')");
+  const mineOut = (await asSession(X, xSession, "select public.account_export() e")).rows[0].e;
+  ok("the export has the account and how it signs in", mineOut.account.id === X && mineOut.account.email === "x@x.test"
+    && mineOut.sign_in_methods.length === 1 && mineOut.sign_in_methods[0].provider === "email" && mineOut.profile.username === "Exporter");
+  ok("its money and rewards", mineOut.wallets.length === 1 && mineOut.wallets[0].balance === 10 && mineOut.ledger.length === 1
+    && mineOut.reward_claims.length === 1);
+  ok("its saves, scores and games played", mineOut.saves[0].data.level === 4 && mineOut.scores[0].score === 42
+    && mineOut.games_played[0].product_id === "my-game");
+  ok("its character, ban and appeal", mineOut.characters[0].banned === true && mineOut.characters[0].ban_reason === "Rude"
+    && mineOut.ban_appeals[0].message === "Sorry");
+  ok("its sessions and friends", mineOut.sessions.length === 1 && mineOut.sessions[0].ip === "203.0.113.9"
+    && mineOut.friends.length === 1 && mineOut.friends[0].username === "Other" && mineOut.friends[0].status === "outgoing");
+  const text = JSON.stringify(mineOut);
+  ok("nothing of anyone else's money, and no private note or keys", !text.includes("private words") && !text.includes("export-key-0001")
+    && !text.includes("export-other-01") && !text.includes('"balance":77'));
+  const handedX = (await db.query("insert into auth.sessions (user_id) values ($1) returning id", [X])).rows[0].id;
+  await as("service_role", null, "select public.handoff_session_mark($1, $2, 'my-game')", [handedX, X]);
+  await fails("a hand-off session can't take a copy", "sign_in_again", () => asSession(X, handedX, "select public.account_export()"));
+  await fails("signed-out visitors can't export", "permission denied", () => as("anon", null, "select public.account_export()"));
+}
+
+// --- backup health
+{
+  const status = async () => (await as("service_role", null, "select public.backup_status() s")).rows[0].s;
+  ok("with no backup recorded, it is overdue", (await status()).stale === true && (await status()).finished_at === null);
+  await fails("players can't record a backup", "permission denied", () =>
+    as("authenticated", A, "select public.backup_record(36, 252, 17)"));
+  await fails("or read the history", "permission denied", () => as("authenticated", A, "select * from public.backup_runs"));
+  await as("service_role", null, "select public.backup_record(36, 252, 17)");
+  const fresh = await status();
+  ok("a recorded backup is fresh", fresh.stale === false && fresh.tables === 36 && fresh.rows === 252 && fresh.accounts === 17 && fresh.hours_ago === 0);
+  ok("a fresh backup sends no alert", (await as("service_role", null, "select public.backup_alert() r")).rows[0].r === "fresh");
+  await db.query("update public.backup_runs set finished_at = now() - interval '49 hours'");
+  const old = await status();
+  ok("after two days it is overdue", old.stale === true && old.hours_ago === 49);
+  ok("the alert says why it can't send here (no vault in the test database)",
+    (await as("service_role", null, "select public.backup_alert() r")).rows[0].r === "no_vault");
+  await fails("players can't trigger the alert", "permission denied", () => as("authenticated", A, "select public.backup_alert()"));
+  await as("service_role", null, "select public.backup_record(36, 260, 18)");
+  ok("the newest backup is the one that counts", (await status()).stale === false && (await status()).rows === 260);
+}
+
+// --- the admin page
+{
+  const Boss = (await db.query("insert into auth.users (email) values ('boss@x.test') returning id")).rows[0].id;
+  const Pl = (await db.query("insert into auth.users (email) values ('player.one@x.test') returning id")).rows[0].id;
+  await as("authenticated", Pl, "update public.profiles set username = 'Player_One' where id = $1", [Pl]);
+  await as("authenticated", Boss, "update public.profiles set username = 'Boss' where id = $1", [Boss]);
+  ok("nobody is an admin unless listed", (await db.query("select count(*)::int n from public.admins")).rows[0].n === 0
+    && (await as("authenticated", Boss, "select public.is_admin() a")).rows[0].a === false);
+  await fails("players can't list themselves", "permission denied", () =>
+    as("authenticated", Pl, "insert into public.admins (user_id) values ($1)", [Pl]));
+  await db.query("insert into public.admins (user_id) values ($1)", [Boss]);
+  const bossSession = await signIn(Boss, "0 minutes");
+  const boss = (sql, params = []) => asSession(Boss, bossSession, sql, params);
+  ok("a listed account is an admin", (await boss("select public.is_admin() a")).rows[0].a === true);
+  ok("a player is not", (await as("authenticated", Pl, "select public.is_admin() a")).rows[0].a === false);
+  const handedBoss = await signIn(Boss, "0 minutes");
+  await as("service_role", null, "select public.handoff_session_mark($1, $2, 'my-game')", [handedBoss, Boss]);
+  ok("an admin's hand-off session is not", (await asSession(Boss, handedBoss, "select public.is_admin() a")).rows[0].a === false);
+  for (const call of ["admin_overview()", "admin_find('pl')", `admin_player('${Pl}')`, `admin_set_ban('${Pl}', 'my-game', true)`,
+    "admin_answer_appeal(1, true)", `admin_grant_currency('${Pl}', 'diamonds', 5, 'x')`, `admin_grant_item('${Pl}', 'my-game:dlc-1')`]) {
+    await fails(`a player can't call ${call.split("(")[0]}`, "not_admin", () => as("authenticated", Pl, `select public.${call}`));
+    await fails(`nor a hand-off session ${call.split("(")[0]}`, "not_admin", () => asSession(Boss, handedBoss, `select public.${call}`));
+  }
+  await fails("signed-out visitors can't reach it", "permission denied", () => as("anon", null, "select public.admin_overview()"));
+  await fails("the check itself isn't callable", "permission denied", () => boss("select public.admin_check()"));
+  await fails("nor the log readable directly", "permission denied", () => boss("select * from public.admin_log"));
+
+  const found = async (q) => (await boss("select * from public.admin_find($1)", [q])).rows.map((r) => r.id);
+  ok("find by the start of a username", (await found("player_o")).join() === Pl);
+  ok("find by the start of an email", (await found("PLAYER.ONE@")).join() === Pl);
+  ok("find by account id", (await found(Pl)).join() === Pl);
+  ok("wildcards are taken as written", (await found("%%")).length === 0 && (await found("p")).length === 0);
+
+  await boss("select public.admin_set_ban($1, 'my-game', true, 24, 'Cheating', 'two reports')", [Pl]);
+  const number = (await db.query("select player_number n from public.game_characters where user_id = $1 and product_id = 'my-game'", [Pl])).rows[0].n;
+  ok("find by player number", (await found(String(number))).join() === Pl);
+  const seen = (await boss("select public.admin_player($1) p", [Pl])).rows[0].p;
+  const game = seen.games.find((g) => g.product_id === "my-game");
+  ok("an admin ban holds, with its reason and note", game.banned === true && game.ban_reason === "Cheating" && game.ban_note === "two reports"
+    && (await as("authenticated", Pl, "select * from public.my_bans()")).rows[0].reason === "Cheating");
+  ok("the player's page shows the account", seen.account.email === "player.one@x.test" && seen.profile.username === "Player_One");
+  await fails("no admin ban is longer than 45 days either", "ban_too_long", () => boss("select public.admin_set_ban($1, 'my-game', true, 2000)", [Pl]));
+  await fails("a website can't be banned from", "bad_ban", () => boss("select public.admin_set_ban($1, 'monteworks', true)", [Pl]));
+
+  const appeal = (await as("authenticated", Pl, "select public.ban_appeal('my-game', 'Not me') a")).rows[0].a;
+  const front = (await boss("select public.admin_overview() o")).rows[0].o;
+  const listed = front.appeals.find((x) => x.id === Number(appeal));
+  ok("the front page lists the open appeal with the note", listed?.username === "Player_One" && listed.ban_note === "two reports"
+    && listed.message === "Not me");
+  ok("and the last backup and the counts", front.backup.stale === false && front.accounts > 0 && front.bans >= 1);
+  await boss("select public.admin_answer_appeal($1, true, 'Lifted.')", [appeal]);
+  ok("accepting the appeal lifts the ban", (await as("authenticated", Pl, "select * from public.my_bans()")).rows.length === 0);
+  await fails("a missing appeal is refused", "no_open_appeal", () => boss("select public.admin_answer_appeal(999999, true)"));
+
+  const after = (await boss("select public.admin_grant_currency($1, 'diamonds', 250, 'Lost purchase') b", [Pl])).rows[0].b;
+  ok("an admin can add currency", Number(after) === 250 && (await bal(Pl, "diamonds")) === 250);
+  ok("the player sees why", (await as("authenticated", Pl, "select reason from public.ledger")).rows[0].reason === "support: Lost purchase");
+  await boss("select public.admin_grant_currency($1, 'diamonds', -50, 'Correction')", [Pl]);
+  ok("and take some back", (await bal(Pl, "diamonds")) === 200);
+  await fails("but not below zero", "insufficient_funds", () => boss("select public.admin_grant_currency($1, 'diamonds', -500, 'Oops')", [Pl]));
+  await fails("a grant needs a reason", "bad_grant", () => boss("select public.admin_grant_currency($1, 'diamonds', 5, ' ')", [Pl]));
+  await fails("and a sane amount", "bad_grant", () => boss("select public.admin_grant_currency($1, 'diamonds', 5000000, 'x')", [Pl]));
+  await boss("select public.admin_grant_item($1, 'my-game:dlc-1')", [Pl]);
+  ok("an admin can give an item", (await as("authenticated", Pl, "select sku_id from public.entitlements")).rows[0].sku_id === "my-game:dlc-1");
+  await fails("an unknown item is refused", "unknown_sku", () => boss("select public.admin_grant_item($1, 'nope')", [Pl]));
+
+  const log = (await boss("select public.admin_overview() o")).rows[0].o.log;
+  ok("everything an admin changed is in the log, newest first", log.map((l) => l.action).join() ===
+    "grant_item,grant_currency,grant_currency,appeal_accepted,ban" && log[0].admin_name === "Boss" && log[0].target_name === "Player_One"
+    && log[4].detail.reason === "Cheating");
+  await db.query("delete from auth.users where id = $1", [Boss]);
+  ok("a deleted admin is off the list", (await db.query("select count(*)::int n from public.admins")).rows[0].n === 0);
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

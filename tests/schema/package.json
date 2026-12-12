@@ -1,0 +1,7 @@
+﻿{
+  "name": "accounts-schema-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node test.mjs ../.." },
+  "devDependencies": { "@electric-sql/pglite": "^0.6.1" }
+}
