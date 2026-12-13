@@ -846,6 +846,29 @@ await as("authenticated", U, "update public.profiles set username = 'Unlocker', 
 ok("a public profile lists every game seen in", (await page("Unlocker")).games.map((g) => g.id).join() === "game-two,my-game");
 await db.exec("delete from public.unlock_rules");
 
+// --- the first real rules (20261214000200): they wait for their games, then hand out by play
+{
+  const first = readFileSync(join(dir, "20261214000200_first_unlock_rules.sql"), "utf8");
+  const firstItems = "('kill-comedy:tomato-tosser', 'scary-night:comedy-club-regular')";
+  ok("the first rules wait for games that aren't there", (await db.query(
+    `select count(*)::int n from public.skus where id in ${firstItems}`)).rows[0].n === 0);
+  await db.exec("insert into public.products (id, name) values ('kill-comedy', 'Kill Comedy'), ('scary-night', 'Scary Night')");
+  await db.exec(first);
+  await db.exec(first);
+  ok("run twice, they make two items and two rules", (await db.query(
+    `select (select count(*) from public.skus where id in ${firstItems})::int s, (select count(*) from public.unlock_rules)::int r`)).rows[0].s === 2
+    && (await db.query("select count(*)::int n from public.unlock_rules")).rows[0].n === 2);
+  const T = (await db.query("insert into auth.users (email) values ('toss@x.test') returning id")).rows[0].id;
+  const has = async () => (await as("authenticated", T, "select sku_id from public.entitlements order by sku_id")).rows.map((e) => e.sku_id).join();
+  ok("nothing before playing", (await as("authenticated", T, "select public.claim_unlocks() u")).rows[0].u.length === 0);
+  await as("authenticated", T, "select public.heartbeat('tomato-toss')");
+  ok("playing Tomato Toss gives the Kill Comedy item", (await has()) === "kill-comedy:tomato-tosser");
+  await as("authenticated", T, "select public.heartbeat('kill-comedy')");
+  ok("playing Kill Comedy gives the Scary Night item", (await has()) === "kill-comedy:tomato-tosser,scary-night:comedy-club-regular");
+  await db.query("delete from auth.users where id = $1", [T]);
+  await db.exec(`delete from public.unlock_rules; delete from public.skus where id in ${firstItems}; delete from public.products where id in ('kill-comedy', 'scary-night')`);
+}
+
 // --- bans end, say why, and can be appealed
 {
 const banKey = (await as("service_role", null, "select public.game_server_register('my-game', 'Bans') k")).rows[0].k;
