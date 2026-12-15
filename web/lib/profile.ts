@@ -10,11 +10,13 @@ export const POSTS_PER_PAGE = 10
 // The website whose ban stops a player posting, commenting and changing their picture, bio or names.
 export const PROFILE_BAN_PRODUCT = 'monteworks'
 
-// Pictures: the browser makes every picture a square JPEG of this size before it goes up.
-export const PICTURE_SIZE = 256
-// The largest photo a player may pick (it is shrunk before upload, so this is about phone photos).
-export const PICTURE_PICK_MAX = 15 * 1024 * 1024
-export const PICTURE_BUCKET = 'avatars'
+// Pictures are premade (public.profile_pictures), drawn in the Kill Comedy icon style and served from this site's
+// public/avatars folder. Nobody uploads one.
+export type ProfilePicture = { id: string; name: string; grp: string }
+
+export function pictureUrl(id: string): string {
+  return `/avatars/${encodeURIComponent(id)}.png`
+}
 
 export type Visibility = 'private' | 'friends' | 'link'
 
@@ -96,7 +98,7 @@ const PROBLEMS: Record<string, string> = {
   post_full: 'This post has as many comments as it can take.',
   no_comment: 'That comment isn’t there any more.',
   bad_bio: `A bio is up to ${BIO_MAX} characters.`,
-  bad_picture: 'That picture didn’t upload properly. Try again.',
+  bad_picture: 'That picture isn’t one you can pick.',
   unknown_sku: 'That badge isn’t there any more.',
   bad_report: 'Pick a reason.',
   nothing_to_report: 'That isn’t there any more.',

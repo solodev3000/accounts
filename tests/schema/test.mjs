@@ -1230,37 +1230,32 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
   await as("authenticated", Gu, "update public.profiles set visibility = 'link' where id = $1", [Gu], true);
   ok("a guest still never gets a page", (await view(null, "Guest_Page")) === null && (await view(Gu, "Guest_Page")) === null);
 
-  // picture
+  // picture: one of the premade ones (20261216000100), never an upload
   await fails("players can't set a picture address themselves", "permission denied", () =>
     as("authenticated", Ow, "update public.profiles set avatar_url = 'https://evil.test/x.png' where id = $1", [Ow]));
-  await db.exec(`create schema if not exists storage;
-    create table if not exists storage.objects (bucket_id text, name text, owner_id text, metadata jsonb,
-      created_at timestamptz not null default now())`);
-  const room = async (who, name, guest = false) =>
-    (await as("authenticated", who, "select public.avatar_upload_room($1) r", [name], guest)).rows[0].r;
-  const pic = `${Ow}/1765800000000.jpg`;
-  ok("a picture may go in the player's own folder", (await room(Ow, pic)) === true);
-  ok("not in someone else's", (await room(St, pic)) === false);
-  for (const bad of [`${Ow}/x.png`, `${Ow}/../${St}/1765800000000.jpg`, `${Ow}/1765800000000.jpg.html`, `${Ow}/a/1765800000000.jpg`]) {
-    ok(`not under a strange name: ${bad.slice(37)}`, (await room(Ow, bad)) === false);
+  await fails("nor which picture it is", "permission denied", () =>
+    as("authenticated", Ow, "update public.profiles set picture = 'Cat' where id = $1", [Ow]));
+  const choices = (await as("anon", null, "select id from public.profile_pictures where active order by sort")).rows.map((r) => r.id);
+  ok("anyone can read the 48 premade pictures, in order", choices.length === 48 && choices[0] === "EasySmile" && choices[47] === "RubberChicken");
+  await fails("nobody can add one", "permission denied", () =>
+    as("authenticated", Ow, "insert into public.profile_pictures (id, name, grp, sort) values ('Mine', 'Mine', 'People', 99)"));
+  const url = (await as("authenticated", Ow, "select public.profile_set_picture('Cat') u")).rows[0].u;
+  ok("a premade picture becomes the picture, by its address on the accounts website",
+    url === "https://accounts.monteworks.com/avatars/Cat.png" && (await view(null)).avatar_url === url
+    && (await db.query("select picture from public.profiles where id = $1", [Ow])).rows[0].picture === "Cat");
+  for (const bad of ["cat", "Nope", "../Cat", "Cat.png", "", null]) {
+    await fails(`not a picture nobody made: ${JSON.stringify(bad)}`, "bad_picture", () =>
+      as("authenticated", Ow, "select public.profile_set_picture($1)", [bad]));
   }
-  ok("not by a guest", (await room(Gu, `${Gu}/1765800000000.jpg`, true)) === false);
-  await fails("a file that isn't there can't be the picture", "bad_picture", () =>
-    as("authenticated", Ow, "select public.profile_set_picture($1)", [pic]));
-  await db.query("insert into storage.objects (bucket_id, name, owner_id) values ('avatars', $1, $2)", [pic, Ow]);
-  const url = (await as("authenticated", Ow, "select public.profile_set_picture($1) u", [pic])).rows[0].u;
-  ok("an uploaded file becomes the picture", url === (await db.query("select public.avatar_base() b")).rows[0].b + pic
-    && (await view(null)).avatar_url === url);
-  const stPic = `${St}/1765800000001.jpg`;
-  await db.query("insert into storage.objects (bucket_id, name, owner_id) values ('avatars', $1, $2)", [stPic, St]);
-  await fails("someone else's file can't be", "bad_picture", () =>
-    as("authenticated", Ow, "select public.profile_set_picture($1)", [stPic]));
-  await db.query("insert into storage.objects (bucket_id, name, owner_id) values ('avatars', $1, $2), ('avatars', $3, $2)",
-    [`${Ow}/1765800000002.jpg`, Ow, `${Ow}/1765800000003.jpg`]);
-  ok("three files in the folder is the most", (await room(Ow, `${Ow}/1765800000004.jpg`)) === false);
-  await db.query("delete from storage.objects where name like $1 and name <> $2", [`${Ow}/%`, pic]);
+  await db.query("update public.profile_pictures set active = false where id = 'Dog'");
+  await fails("nor one taken out of the list", "bad_picture", () => as("authenticated", Ow, "select public.profile_set_picture('Dog')"));
+  await db.query("update public.profile_pictures set active = true where id = 'Dog'");
+  await fails("guests don't choose one", "sign_in_needed", () => as("authenticated", Gu, "select public.profile_set_picture('Cat')", [], true));
+  ok("the upload rules are gone", (await db.query(
+    "select count(*)::int n from pg_proc where proname in ('avatar_upload_room', 'avatar_name_ok', 'avatar_base')")).rows[0].n === 0);
   ok("the picture shows to friends in their list", (await as("authenticated", Fr,
     "select avatar_url from public.friends_list() where user_id = $1", [Ow])).rows[0].avatar_url === url);
+  ok("and the owner sees which one it is", (await as("authenticated", Ow, "select public.my_profile() p")).rows[0].p.picture === "Cat");
 
   // bio
   const kept = (await as("authenticated", Ow, "select public.profile_set_bio($1) b",
@@ -1359,24 +1354,24 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
   let queue = (await mod("select public.admin_profile_reports() q")).rows[0].q;
   ok("a report reaches the admin once, with what it said", queue.reports.length === 1 && queue.reports[0].content === kept
     && queue.reports[0].current === kept && queue.reports[0].reporter === "Stranger" && queue.reports[0].detail === "rude");
-  ok("the newest pictures are there to skim", queue.pictures.some((p) => p.username === "Owner" && p.avatar_url === url));
+  ok("the admin queue has no pictures to skim any more", queue.pictures === undefined);
   await fails("nobody reports themself", "bad_report", () => report(Ow, Ow, "bio", "spam"));
   await fails("a reason is one of the list", "bad_report", () => report(St, Ow, "bio", "ugly"));
   await fails("a post report needs the post", "bad_report", () => report(St, Ow, "post", "spam"));
   await fails("and it must be theirs", "nothing_to_report", () => report(St, Fr, "post", "spam", P1));
-  await fails("nothing to report is refused", "nothing_to_report", () => report(St, Fr, "picture", "spam"));
+  await fails("nothing to report is refused", "nothing_to_report", () => report(St, Fr, "bio", "spam"));
+  await fails("a premade picture is nothing to report", "bad_report", () => report(St, Ow, "picture", "offensive"));
   await fails("signed-out visitors can't report", "permission denied", () =>
     as("anon", null, "select public.profile_report($1, 'bio', 'spam')", [Ow]));
   await report(St, Ow, "post", "spam", P1);
   const C3 = await comment(Fr, P1, "a comment to report");
   await report(St, Fr, "comment", "harassment", C3);
   await report(St, Ow, "name", "impersonation");
-  await report(St, Ow, "picture", "offensive");
   queue = (await mod("select public.admin_profile_reports() q")).rows[0].q;
-  ok("every kind can be reported", queue.reports.map((r) => r.kind).join() === "bio,post,comment,name,picture"
+  ok("every kind can be reported", queue.reports.map((r) => r.kind).join() === "bio,post,comment,name"
     && queue.reports[3].content === "@Owner");
   await db.query(`insert into public.profile_reports (target, kind, content, reason, reporter, open)
-    select $1, 'bio', 'x', 'spam', $2, false from generate_series(1, 15)`, [Fr, St]);
+    select $1, 'bio', 'x', 'spam', $2, false from generate_series(1, 16)`, [Fr, St]);
   await report(St, Fr, "name", "spam");
   ok("20 reports a day from one player, then quietly no more", (await db.query(
     "select count(*)::int n from public.profile_reports where reporter = $1 and kind = 'name' and target = $2", [St, Fr])).rows[0].n === 0);
@@ -1391,7 +1386,8 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
   ok("removing a post takes its comments and their reports", (await postsOf(null)).length === 0
     && (await db.query("select count(*)::int n from public.profile_reports where open and kind in ('post', 'comment')")).rows[0].n === 0);
   await mod("select public.admin_profile_remove($1, 'picture')", [Ow]);
-  ok("removing a picture clears it", (await row(Ow)).avatar_url === null);
+  ok("removing a picture clears it", (await row(Ow)).avatar_url === null
+    && (await db.query("select picture from public.profiles where id = $1", [Ow])).rows[0].picture === null);
   const nameReport = (await mod("select public.admin_profile_reports() q")).rows[0].q.reports.find((r) => r.kind === "name").id;
   await mod("select public.admin_profile_report_close($1)", [nameReport]);
   await fails("a dismissed report can't be closed twice", "no_open_report", () =>
@@ -1410,7 +1406,7 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
   await fails("and bios", "profile_banned", () => as("authenticated", Ow, "select public.profile_set_bio('hi')"));
   await fails("and name changes", "profile_banned", () =>
     as("authenticated", Ow, "update public.profiles set display_name = 'New Me' where id = $1", [Ow]));
-  ok("and pictures", (await room(Ow, `${Ow}/1765800000009.jpg`)) === false);
+  await fails("and picture changes", "profile_banned", () => as("authenticated", Ow, "select public.profile_set_picture('Owl')"));
   const P2 = await post(Fr, "a post by Frenn");
   await fails("and comments", "profile_banned", () => comment(Ow, P2, "hi"));
   const banned = await view(Ow);
@@ -1433,7 +1429,7 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
   const exported = (await as("authenticated", Fr, "select public.account_export() e")).rows[0].e;
   ok("download my data has posts, comments and reports sent", exported.posts.length === 1 && exported.comments.length === 1
     && exported.comments[0].post_owner === "Owner" && Array.isArray(exported.reports_sent) && exported.profile.bio === "");
-  ok("and the reports the player sent", (await as("authenticated", St, "select public.account_export() e")).rows[0].e.reports_sent.length === 5);
+  ok("and the reports the player sent", (await as("authenticated", St, "select public.account_export() e")).rows[0].e.reports_sent.length === 4);
   ok("the old versions aren't callable", (await db.query(`select count(*)::int n from information_schema.routine_privileges
     where routine_name in ('account_export_base', 'admin_player_base', 'admin_overview_base')
       and grantee in ('anon', 'authenticated', 'PUBLIC')`)).rows[0].n === 0);

@@ -3,13 +3,12 @@
 import { useState, type FormEvent } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { authMessage, rpcMessage } from '@/lib/messages'
-import { PICTURE_BUCKET } from '@/lib/profile'
 import { Status, useRun } from './use-run'
 
 // Deleting needs a sign-in from the last 15 minutes (see account_delete() in the database), so
 // the player confirms with an emailed code, which is a new sign-in. `email` is null for accounts
 // with no real address (Steam placeholder): those rely on having just signed in.
-export function DeleteAccount({ email, userId }: { email: string | null; userId: string }) {
+export function DeleteAccount({ email }: { email: string | null }) {
   const supabase = createClient()
   const [step, setStep] = useState<'closed' | 'warn' | 'code'>('closed')
   const [code, setCode] = useState('')
@@ -36,16 +35,6 @@ export function DeleteAccount({ email, userId }: { email: string | null; userId:
         if (error) return authMessage(error)
         setVerified(true)
       }
-      // The picture is a file, not a row, so it goes first. Its address stops working at once.
-      const pictures = supabase.storage.from(PICTURE_BUCKET)
-      const { data: files, error: listError } = await pictures.list(userId, { limit: 20 })
-      if (!listError && files && files.length > 0) await supabase.rpc('profile_clear_picture')
-      if (listError) return 'Could not remove your picture. Try again.'
-      if (files && files.length > 0) {
-        const { error: removeError } = await pictures.remove(files.map((file) => `${userId}/${file.name}`))
-        if (removeError) return 'Could not remove your picture. Try again.'
-      }
-
       const { error } = await supabase.rpc('account_delete')
       if (error) {
         // The code's sign-in is too old by now: start again with a new one.
@@ -71,7 +60,7 @@ export function DeleteAccount({ email, userId }: { email: string | null; userId:
   return (
     <>
       <p>
-        This erases your profile, picture, posts, characters, saves, in-game money, items, scores and friends in every Monteworks game,
+        This erases your profile, posts, characters, saves, in-game money, items, scores and friends in every Monteworks game,
         straight away. <strong>It can’t be undone.</strong>
       </p>
       {step === 'warn' ? (

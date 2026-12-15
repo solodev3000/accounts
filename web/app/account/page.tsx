@@ -26,7 +26,7 @@ import { Brand } from '@/app/ui/brand'
 import { Avatar } from '@/app/ui/avatar'
 import { LegalLinks } from '@/app/ui/legal-links'
 import { AlertIcon, FriendsIcon, MailIcon, ShieldIcon, UserIcon, WalletIcon } from '@/app/ui/icons'
-import { PROFILE_BAN_PRODUCT, type Badge, type Visibility } from '@/lib/profile'
+import { PROFILE_BAN_PRODUCT, type Badge, type ProfilePicture, type Visibility } from '@/lib/profile'
 
 type Named = { id: string; name: string }
 type Wallet = { currency_id: string; balance: number }
@@ -42,6 +42,7 @@ type LedgerRow = {
 type UnlockRule = { id: number; sku_id: string; requires_product: string | null; requires_sku: string | null }
 type PlatformLink = { platform: string; platform_user_id: string; linked_at: string }
 type MyProfile = {
+  picture: string | null
   avatar_url: string | null
   bio: string
   visibility: Visibility
@@ -86,7 +87,7 @@ export default async function AccountPage({
   // The server's day is a UTC day; so is this.
   const today = new Date().toISOString().slice(0, 10)
 
-  const [profile, links, currencies, products, wallets, entitlements, ledger, friends, blocks, boards, reward, claims, sessions, rules, skus, bans, admin, mine] = await Promise.all([
+  const [profile, links, currencies, products, wallets, entitlements, ledger, friends, blocks, boards, reward, claims, sessions, rules, skus, bans, admin, mine, pictures] = await Promise.all([
     supabase.from('profiles').select('username, display_name').eq('id', user.id).maybeSingle(),
     supabase.from('platform_links').select('platform, platform_user_id, linked_at').eq('user_id', user.id),
     supabase.from('currencies').select('id, name'),
@@ -121,6 +122,7 @@ export default async function AccountPage({
     supabase.rpc('my_bans'),
     supabase.rpc('is_admin'),
     supabase.rpc('my_profile'),
+    supabase.from('profile_pictures').select('id, name, grp').eq('active', true).order('sort'),
   ])
 
   const blockedIds = (blocks.data ?? []).map((row) => row.blocked as string)
@@ -161,7 +163,13 @@ export default async function AccountPage({
           </Card>
 
           <Card title="Picture and bio" text="Your picture shows wherever your name does. Your bio shows on your page.">
-            <PictureForm userId={user.id} name={shownName} url={page.avatar_url} banned={postingBanned} />
+            <PictureForm
+              userId={user.id}
+              name={shownName}
+              picture={page.picture}
+              pictures={(pictures.data ?? []) as ProfilePicture[]}
+              banned={postingBanned}
+            />
             <div style={{ marginTop: '1.25rem' }}>
               <BioForm bio={page.bio} banned={postingBanned} />
             </div>
@@ -221,7 +229,7 @@ export default async function AccountPage({
       </Card>
 
       <Card title="Delete account" text="Erase this account and everything in it, for good.">
-        <DeleteAccount email={email} userId={user.id} />
+        <DeleteAccount email={email} />
       </Card>
     </>
   )

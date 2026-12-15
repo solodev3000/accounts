@@ -3,21 +3,11 @@
 import { useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Status, useRun } from '@/app/account/use-run'
-import { Avatar } from '@/app/ui/avatar'
-import {
-  PICTURE_BUCKET,
-  PROFILE_BAN_PRODUCT,
-  REPORT_KINDS,
-  REPORT_REASONS,
-  postedAt,
-  shownName,
-  type ReportKind,
-} from '@/lib/profile'
+import { PROFILE_BAN_PRODUCT, REPORT_KINDS, REPORT_REASONS, shownName, type ReportKind } from '@/lib/profile'
 
-// What players reported on each other's pages (pictures, bios, names, posts, comments), oldest
-// first, and the newest pictures to skim, since pictures show without waiting for a look. Taking
-// something down closes the reports about it; a posting ban stops the player putting anything new
-// up for a while. Every function checks the admins list.
+// What players reported on each other's pages (bios, names, posts, comments), oldest first. Pictures are
+// premade, so there are none to report or skim. Taking something down closes the reports about it; a posting
+// ban stops the player putting anything new up for a while. Every function checks the admins list.
 
 type Report = {
   id: number
@@ -34,7 +24,6 @@ type Report = {
   created_at: string
   banned_until: string | null
 }
-type Picture = { user_id: string; username: string | null; display_name: string | null; avatar_url: string; set_at: string | null }
 
 type Client = ReturnType<typeof createClient>
 
@@ -45,23 +34,10 @@ function when(at: string | null): string {
   return at ? `${at.slice(0, 16).replace('T', ' ')} UTC` : 'never'
 }
 
-// Removes a player's picture files. The database has already taken the picture off their profile.
-export async function removePictureFiles(supabase: Client, userId: string): Promise<boolean> {
-  const bucket = supabase.storage.from(PICTURE_BUCKET)
-  const { data, error } = await bucket.list(userId, { limit: 20 })
-  if (error) return false
-  if (!data || data.length === 0) return true
-  const { error: removeError } = await bucket.remove(data.map((file) => `${userId}/${file.name}`))
-  return !removeError
-}
-
-// Takes something off a player's page, files included.
+// Takes something off a player's page.
 export async function takeDown(supabase: Client, userId: string, kind: ReportKind, item: number | null): Promise<string | void> {
   const { error } = await supabase.rpc('admin_profile_remove', { p_user: userId, p_kind: kind, p_item: item })
   if (error) return error.message === 'not_admin' ? 'This account is not an admin. Sign in again.' : 'That did not go through. Try again.'
-  if (kind === 'picture' && !(await removePictureFiles(supabase, userId))) {
-    return 'The picture is off their profile, but its file could not be removed. Try again.'
-  }
 }
 
 function Shown({ kind, text }: { kind: ReportKind; text: string }) {
@@ -166,18 +142,14 @@ function ReportRow({ report, reload }: { report: Report; reload: () => void }) {
 
 export function ProfileReports() {
   const supabase = createClient()
-  const { busy, error, info, run } = useRun()
   const [reports, setReports] = useState<Report[] | null>(null)
-  const [pictures, setPictures] = useState<Picture[]>([])
   const [failed, setFailed] = useState('')
 
   async function load() {
     const { data, error } = await supabase.rpc('admin_profile_reports')
     if (error || !data) return setFailed('Could not load the reports.')
     setFailed('')
-    const both = data as { reports: Report[]; pictures: Picture[] }
-    setReports(both.reports)
-    setPictures(both.pictures)
+    setReports((data as { reports: Report[] }).reports)
   }
 
   useEffect(() => {
@@ -185,15 +157,6 @@ export function ProfileReports() {
     // once, when the page opens
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  function removePicture(picture: Picture) {
-    if (!window.confirm(`Remove ${shownName(picture.display_name, picture.username)}'s picture?`)) return
-    run(async () => {
-      const problem = await takeDown(supabase, picture.user_id, 'picture', null)
-      if (problem) return problem
-      await load()
-    }, 'Picture removed.')
-  }
 
   if (failed) {
     return (
@@ -215,28 +178,6 @@ export function ProfileReports() {
           ))}
         </ul>
       )}
-
-      <h3 className="subhead">Newest pictures</h3>
-      {pictures.length === 0 ? (
-        <p className="empty">Nobody has a picture yet.</p>
-      ) : (
-        <div className="admin-picture-grid">
-          {pictures.map((picture) => {
-            const name = shownName(picture.display_name, picture.username)
-            return (
-              <div key={picture.user_id}>
-                <Avatar name={name} seed={picture.user_id} url={picture.avatar_url} large />
-                <span>{name}</span>
-                <span className="muted">{picture.set_at ? postedAt(picture.set_at) : ''}</span>
-                <button type="button" className="link quiet" disabled={busy} onClick={() => removePicture(picture)}>
-                  Remove
-                </button>
-              </div>
-            )
-          })}
-        </div>
-      )}
-      <Status error={error} info={info} />
     </>
   )
 }

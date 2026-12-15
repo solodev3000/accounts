@@ -7,3 +7,7 @@
 /accounts-sdk.js
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=3600
+
+# The premade profile pictures: they never change under the same name.
+/avatars/*
+  Cache-Control: public, max-age=604800

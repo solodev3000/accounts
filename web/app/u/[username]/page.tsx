@@ -66,11 +66,8 @@ export default async function PublicProfilePage({ params }: { params: Promise<{ 
       ? `In ${profile.current_product.name}`
       : 'Online'
     : 'Offline'
-  const reportable: ReportKind[] = [
-    ...(profile.avatar_url ? (['picture'] as const) : []),
-    ...(profile.bio ? (['bio'] as const) : []),
-    'name',
-  ]
+  // Pictures are premade, so there's no picture to report.
+  const reportable: ReportKind[] = [...(profile.bio ? (['bio'] as const) : []), 'name']
 
   return (
     <main className="account">

@@ -714,7 +714,7 @@ export function AdminConsole({ overview, products, currencies, skus }: Props) {
 
       <Card
         title={overview.profile_reports > 0 ? `Player reports (${overview.profile_reports})` : 'Player reports'}
-        text="What players reported on each other's pages. Pictures, bios and posts show without waiting, so check here."
+        text="What players reported on each other's pages. Bios and posts show without waiting, so check here."
       >
         <ProfileReports />
       </Card>
