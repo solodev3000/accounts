@@ -623,6 +623,12 @@ ok("Tomato Toss signs in on its own page", typeof (await as("authenticated", A,
   "select public.handoff_create('tomato-toss', $1, $2) c", [tossPage, tossChallenge])).rows[0].c === "string");
 ok("and on www too", (await db.query("select public.redirect_allowed('tomato-toss', $1) r",
   ["https://www.monteworks.com/assets/play/tomato-toss/signed-in.html"])).rows[0].r === true);
+// (it moved to the Arcade on 15 December 2026)
+ok("and at the Arcade, where it's played now", typeof (await as("authenticated", A,
+  "select public.handoff_create('tomato-toss', $1, $2) c", ["https://arcade.monteworks.com/assets/play/tomato-toss/signed-in.html", tossChallenge])).rows[0].c === "string");
+const tossRow = (await as("anon", null, "select * from public.arcade_games where slug = 'tomato-toss'")).rows[0];
+ok("the Arcade plays it on its own page", tossRow.play_url === "assets/play/tomato-toss/index.html" && tossRow.opens_elsewhere === false
+  && tossRow.score_board === "tomato-toss" && tossRow.best_key === "tomato-toss-best" && tossRow.how_to.length === 6);
 for (const bad of ["https://monteworks.com/", "https://monteworks.com/assets/play/tomato-toss/signed-in.html?x=1",
   "https://monteworks.com.evil.test/assets/play/tomato-toss/signed-in.html", "http://127.0.0.1:8090/assets/play/tomato-toss/signed-in.html"]) {
   await fails(`Tomato Toss refuses ${bad}`, "redirect_not_allowed", () =>
@@ -682,7 +688,7 @@ ok("one website may take over from another", (await where(W2)).p === "other-site
 await as("authenticated", W2, "select public.heartbeat('my-game')");
 await as("authenticated", W2, "select public.heartbeat()");
 ok("a report with no product still counts (games that don't say which)", (await where(W2)).p === null);
-ok("only monteworks is a website so far", (await db.query("select string_agg(id, ',' order by id) w from public.products where is_website")).rows[0].w === "monteworks,other-site");
+ok("only monteworks and its arcade are websites so far", (await db.query("select string_agg(id, ',' order by id) w from public.products where is_website")).rows[0].w === "monteworks,monteworks-arcade,other-site");
 const marked = await as("authenticated", W2, "update public.products set is_website = true where id = 'my-game'").catch(() => ({ affectedRows: 0 }));
 ok("players can't mark a product as a website", marked.affectedRows === 0
   && (await db.query("select is_website w from public.products where id = 'my-game'")).rows[0].w === false);
@@ -703,6 +709,75 @@ ok("an offline friend shows when they were last seen", longGone.online === false
   && Math.abs(Date.now() - longGone.last_seen_at.getTime() - 3 * 3600e3) < 60e3);
 await fails("signed-out visitors still can't list friends", "permission denied", () =>
   as("anon", null, "select * from public.friends_list()"));
+
+// --- friends see which server a friend is on (20261214000400)
+const S1 = (await db.query("insert into auth.users (email) values ('s1@x.test') returning id")).rows[0].id;
+const S2 = (await db.query("insert into auth.users (email) values ('s2@x.test') returning id")).rows[0].id;
+const serverOf = async (who) => (await db.query("select current_server s from public.profiles where id = $1", [who])).rows[0].s;
+await as("authenticated", S2, "select public.heartbeat('my-game', '1000')");
+ok("a game's heartbeat can name the server", (await serverOf(S2)) === "1000");
+await as("authenticated", S1, "select public.friend_request($1)", [S2]);
+ok("a pending request shows no server, either way", (await friendOf(S1, S2)).current_server === null
+  && (await friendOf(S2, S1)).current_server === null);
+await as("authenticated", S2, "select public.friend_respond($1, true)", [S1]);
+const onServer = await friendOf(S1, S2);
+ok("an accepted friend sees the server", onServer.online === true && onServer.current_product === "my-game" && onServer.current_server === "1000");
+ok("a friend who names no server has none", (await friendOf(S2, S1)).current_server === null);
+await as("authenticated", S2, "select public.heartbeat('monteworks', 'sneaky')");
+ok("a website's heartbeat changes nothing while the game reports", (await serverOf(S2)) === "1000");
+await as("authenticated", S2, "select public.heartbeat('my-game')");
+ok("a heartbeat with no server clears it (back at the menu)", (await serverOf(S2)) === null);
+await as("authenticated", S2, "select public.heartbeat('my-game', $1)", ["  " + "x".repeat(200) + "  "]);
+ok("a long name is cut to 64", (await serverOf(S2)).length === 64);
+await as("authenticated", S2, "select public.heartbeat('my-game', '   ')");
+ok("a blank name is no server", (await serverOf(S2)) === null);
+await as("authenticated", S2, "select public.heartbeat('my-game', '1000')");
+await db.query("update public.profiles set last_seen_at = now() - interval '100 seconds' where id = $1", [S2]);
+await as("authenticated", S2, "select public.heartbeat('monteworks', 'sneaky')");
+ok("a website that takes over names no server", (await serverOf(S2)) === null && (await where(S2)).p === "monteworks");
+await as("authenticated", S2, "select public.heartbeat('my-game', '1000')");
+await db.query("update public.profiles set last_seen_at = now() - interval '3 hours' where id = $1", [S2]);
+ok("an offline friend's server isn't told", (await friendOf(S1, S2)).current_server === null);
+await as("authenticated", S2, "select public.heartbeat('no-such-game', '1000')");
+ok("an unknown product has no server", (await serverOf(S2)) === null);
+ok("the server isn't a column players can read", (await as("authenticated", S1,
+  "select current_server from public.profiles where id = $1", [S2]).then(() => false, (e) => /permission denied/.test(e.message))));
+await fails("signed-out visitors can't report a server", "permission denied", () =>
+  as("anon", null, "select public.heartbeat('my-game', '1000')"));
+
+// --- inviting a friend to your server (20261214000500)
+const invitesFor = async (who, product = "my-game") =>
+  (await as("authenticated", who, "select * from public.friend_invites_take($1)", [product])).rows;
+const invite = (from, to) => as("authenticated", from, "select public.friend_invite($1) r", [to]);
+const inviteRows = async () => Number((await db.query("select count(*) n from public.game_invites")).rows[0].n);
+await fails("you can't invite from a menu", "not_on_a_server", () => invite(S2, S1));
+await as("authenticated", S2, "select public.heartbeat('my-game', '1000')");
+ok("an invite goes to an accepted friend", (await invite(S2, S1)).rows[0].r === "sent");
+await fails("asking the same friend again at once is refused", "too_many_requests", () => invite(S2, S1));
+await fails("a stranger can't be invited", "bad_target", () => invite(S2, A));
+await fails("nor yourself", "bad_target", () => invite(S2, S2));
+ok("nobody else gets it", (await invitesFor(S2)).length === 0 && (await invitesFor(A)).length === 0);
+ok("another game doesn't get it", (await invitesFor(S1, "monteworks")).length === 0);
+const gotInvite = await invitesFor(S1);
+ok("the friend gets it, with the server and who asked", gotInvite.length === 1 && gotInvite[0].from_user === S2 && gotInvite[0].server === "1000");
+ok("an invite is handed over once", (await invitesFor(S1)).length === 0);
+await db.query("update public.game_invites set created_at = now() - interval '30 seconds'");
+await as("authenticated", S2, "select public.heartbeat('my-game', '1001')");
+await invite(S2, S1);
+const newer = await invitesFor(S1);
+ok("a newer invite replaces the older one", newer.length === 1 && newer[0].server === "1001" && (await inviteRows()) === 1);
+await db.query("update public.game_invites set created_at = now() - interval '3 minutes', taken_at = null");
+ok("an invite lasts two minutes, and old ones are cleared", (await invitesFor(S1)).length === 0 && (await inviteRows()) === 0);
+await db.query("update public.profiles set last_seen_at = now() - interval '3 hours' where id = $1", [S2]);
+await fails("an offline player can't invite", "not_on_a_server", () => invite(S2, S1));
+await as("authenticated", S2, "select public.heartbeat('my-game', '1000')");
+await invite(S2, S1);
+await as("authenticated", S1, "select public.block_user($1)", [S2]);
+ok("a blocked player's invite never arrives", (await invitesFor(S1)).length === 0);
+await fails("and they can't send another", "bad_target", () => invite(S2, S1));
+ok("the invites aren't a table players can read", (await as("authenticated", S1,
+  "select * from public.game_invites").then(() => false, (e) => /permission denied/.test(e.message))));
+await fails("signed-out visitors can't invite", "permission denied", () => as("anon", null, "select public.friend_invite($1)", [S1]));
 
 // --- public profile pages are opt-in
 const page = async (name, role = "anon", who = null) =>

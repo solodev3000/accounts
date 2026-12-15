@@ -3,6 +3,8 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Status, useRun } from '@/app/account/use-run'
+import { ArcadeGames } from './arcade'
+import { ArcadeUploads } from './arcade-uploads'
 
 type Named = { id: string; name: string }
 
@@ -568,6 +570,14 @@ function logLine(entry: LogEntry, products: Named[]): string {
       return `changed ${who}'s ${detail.currency} by ${detail.amount}: ${detail.reason}`
     case 'grant_item':
       return `gave ${who} ${detail.sku}`
+    case 'arcade_game_add':
+      return `added the Arcade game ${detail.slug} (${detail.status})`
+    case 'arcade_game_edit':
+      return `changed the Arcade game ${detail.slug} (${detail.status})`
+    case 'arcade_upload_approve':
+      return `approved ${who}'s Arcade game ${detail.slug}`
+    case 'arcade_upload_reject':
+      return `sent back ${who}'s Arcade game ${detail.slug}`
     default:
       return `${entry.action} ${who}`
   }
@@ -615,6 +625,14 @@ export function AdminConsole({ overview, products, currencies, skus }: Props) {
 
       <Card title="Players" text="Look someone up to see their account, ban them, or fix their wallet.">
         <Players products={products} currencies={currencies} skus={skus} />
+      </Card>
+
+      <Card title="Arcade uploads" text="Games other people sent in. Nothing is public until you approve it here.">
+        <ArcadeUploads />
+      </Card>
+
+      <Card title="Arcade games" text="The games on arcade.monteworks.com. A game shows there once it is Live.">
+        <ArcadeGames />
       </Card>
 
       <Card title="Log" text="The last 50 things admins changed.">

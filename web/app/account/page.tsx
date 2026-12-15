@@ -346,6 +346,7 @@ export default async function AccountPage({
       <header className="topbar">
         <Brand label="Account" />
         <span className="row">
+          {!user.is_anonymous && <a href="/games">Your games</a>}
           {admin.data === true && <a href="/admin">Admin</a>}
           <SignOutButton className="secondary small" icon />
         </span>

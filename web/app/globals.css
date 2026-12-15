@@ -917,3 +917,59 @@ td.loss {
 textarea {
   resize: vertical;
 }
+
+/* ---------- uploading games to the Arcade (/games, and the review queue on /admin) ---------- */
+.rules {
+  margin: 0 0 0.9rem;
+  padding-left: 1.2rem;
+  color: var(--muted);
+  display: grid;
+  gap: 0.3rem;
+}
+
+.progress {
+  position: relative;
+  margin: 1rem 0 0.4rem;
+  padding-top: 0.9rem;
+}
+
+.progress::before,
+.progress > span {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 0.5rem;
+  border-radius: 99px;
+}
+
+.progress::before {
+  width: 100%;
+  background: var(--panel-strong);
+}
+
+.progress > span {
+  background: var(--accent);
+  transition: width 0.2s;
+}
+
+.progress > small {
+  color: var(--muted);
+}
+
+.game-frame {
+  flex-basis: 100%;
+  aspect-ratio: 16 / 9;
+  margin-top: 0.8rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: #000;
+}
+
+.game-frame > iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
