@@ -15,11 +15,13 @@ type Props = {
   name: string
   seed: string
   large?: boolean
+  // The player's picture, if they have one. Without it: their initials on their colour.
+  url?: string | null
   // Shows a presence dot: true is online, false is offline.
   online?: boolean
 }
 
-export function Avatar({ name, seed, large, online }: Props) {
+export function Avatar({ name, seed, large, url, online }: Props) {
   const h = hue(seed)
   return (
     <span
@@ -27,7 +29,7 @@ export function Avatar({ name, seed, large, online }: Props) {
       style={{ background: `linear-gradient(135deg, hsl(${h} 70% 58%), hsl(${(h + 50) % 360} 65% 38%))` }}
       aria-hidden="true"
     >
-      {initials(name)}
+      {url ? <img src={url} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" /> : initials(name)}
       {online !== undefined && <span className={online ? 'presence on' : 'presence'} />}
     </span>
   )

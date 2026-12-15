@@ -55,6 +55,7 @@ export function rpcMessage(error: ErrorLike): string {
 }
 
 export function profileMessage(error: ErrorLike): string {
+  if (error?.message === 'profile_banned') return 'You can’t change your names while you’re banned from posting.'
   if (error?.code === '23505') return 'That username is taken.'
   if (error?.code === '23514') return 'Use 3-20 letters, numbers or underscores for the username, and up to 32 characters for the display name.'
   return FALLBACK

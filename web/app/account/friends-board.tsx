@@ -11,7 +11,9 @@ type Entry = {
   user_id: string
   username: string | null
   display_name: string | null
+  avatar_url: string | null
   score: number
+  has_page: boolean
 }
 
 type Props = { boards: Board[]; productNames: Record<string, string>; userId: string }
@@ -80,9 +82,18 @@ export function FriendsBoard({ boards, productNames, userId }: Props) {
               <li key={entry.user_id}>
                 <div className="item">
                   <span className="rank">{entry.rank}</span>
-                  <Avatar name={name} seed={entry.user_id} />
+                  <Avatar name={name} seed={entry.user_id} url={entry.avatar_url} />
                   <div className="item-text">
-                    <span>{entry.user_id === userId ? `${name} (you)` : name}</span>
+                    <span>
+                      {entry.has_page && entry.username ? (
+                        <a className="name-link" href={`/u/${entry.username}`}>
+                          {name}
+                        </a>
+                      ) : (
+                        name
+                      )}
+                      {entry.user_id === userId ? ' (you)' : ''}
+                    </span>
                     {entry.username && <span className="muted">@{entry.username}</span>}
                   </div>
                 </div>

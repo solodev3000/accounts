@@ -5,6 +5,9 @@ import { realEmail } from '@/lib/account'
 import { loginPath } from '@/lib/paths'
 import { ProfileForm } from './profile-form'
 import { PublicProfile } from './public-profile'
+import { PictureForm } from './picture-form'
+import { BioForm } from './bio-form'
+import { Badges } from './badges'
 import { EmailForm } from './email-form'
 import { PasswordForm } from './password-form'
 import { Identities } from './identities'
@@ -23,6 +26,7 @@ import { Brand } from '@/app/ui/brand'
 import { Avatar } from '@/app/ui/avatar'
 import { LegalLinks } from '@/app/ui/legal-links'
 import { AlertIcon, FriendsIcon, MailIcon, ShieldIcon, UserIcon, WalletIcon } from '@/app/ui/icons'
+import { PROFILE_BAN_PRODUCT, type Badge, type Visibility } from '@/lib/profile'
 
 type Named = { id: string; name: string }
 type Wallet = { currency_id: string; balance: number }
@@ -37,6 +41,13 @@ type LedgerRow = {
 }
 type UnlockRule = { id: number; sku_id: string; requires_product: string | null; requires_sku: string | null }
 type PlatformLink = { platform: string; platform_user_id: string; linked_at: string }
+type MyProfile = {
+  avatar_url: string | null
+  bio: string
+  visibility: Visibility
+  badges: Badge[]
+  banned_until: string | null
+}
 
 const number = new Intl.NumberFormat('en-US')
 
@@ -75,8 +86,8 @@ export default async function AccountPage({
   // The server's day is a UTC day; so is this.
   const today = new Date().toISOString().slice(0, 10)
 
-  const [profile, links, currencies, products, wallets, entitlements, ledger, friends, blocks, boards, reward, claims, sessions, rules, skus, bans, admin] = await Promise.all([
-    supabase.from('profiles').select('username, display_name, is_public').eq('id', user.id).maybeSingle(),
+  const [profile, links, currencies, products, wallets, entitlements, ledger, friends, blocks, boards, reward, claims, sessions, rules, skus, bans, admin, mine] = await Promise.all([
+    supabase.from('profiles').select('username, display_name').eq('id', user.id).maybeSingle(),
     supabase.from('platform_links').select('platform, platform_user_id, linked_at').eq('user_id', user.id),
     supabase.from('currencies').select('id, name'),
     supabase.from('products').select('id, name'),
@@ -109,6 +120,7 @@ export default async function AccountPage({
     supabase.from('skus').select('id, name'),
     supabase.rpc('my_bans'),
     supabase.rpc('is_admin'),
+    supabase.rpc('my_profile'),
   ])
 
   const blockedIds = (blocks.data ?? []).map((row) => row.blocked as string)
@@ -133,6 +145,8 @@ export default async function AccountPage({
   const displayName = profile.data?.display_name ?? ''
   const shownName = displayName || username || email || 'Player'
   const details = [username && `@${username}`, email !== shownName && email].filter(Boolean)
+  const page = (mine.data ?? null) as MyProfile | null
+  const postingBanned = Boolean(page?.banned_until)
 
   const profileTab = (
     <>
@@ -140,10 +154,25 @@ export default async function AccountPage({
         <ProfileForm userId={user.id} username={username} displayName={displayName} />
       </Card>
 
-      {!user.is_anonymous && (
-        <Card title="Public profile" text="A page about you that anyone with the link can open. Off unless you turn it on.">
-          <PublicProfile userId={user.id} username={username} isPublic={Boolean(profile.data?.is_public)} />
-        </Card>
+      {!user.is_anonymous && page && (
+        <>
+          <Card title="Your page" text="A page about you, with your posts. Choose who can open it.">
+            <PublicProfile userId={user.id} username={username} visibility={page.visibility} />
+          </Card>
+
+          <Card title="Picture and bio" text="Your picture shows wherever your name does. Your bio shows on your page.">
+            <PictureForm userId={user.id} name={shownName} url={page.avatar_url} banned={postingBanned} />
+            <div style={{ marginTop: '1.25rem' }}>
+              <BioForm bio={page.bio} banned={postingBanned} />
+            </div>
+          </Card>
+
+          {page.badges.length > 0 && (
+            <Card title="Badges" text="Things you unlocked by playing. Each shows on your page unless you hide it.">
+              <Badges badges={page.badges} />
+            </Card>
+          )}
+        </>
       )}
     </>
   )
@@ -192,7 +221,7 @@ export default async function AccountPage({
       </Card>
 
       <Card title="Delete account" text="Erase this account and everything in it, for good.">
-        <DeleteAccount email={email} />
+        <DeleteAccount email={email} userId={user.id} />
       </Card>
     </>
   )
@@ -353,7 +382,7 @@ export default async function AccountPage({
       </header>
 
       <section className="hero">
-        <Avatar name={shownName} seed={user.id} large />
+        <Avatar name={shownName} seed={user.id} url={page?.avatar_url} large />
         <div className="hero-text">
           <h1>{shownName}</h1>
           {details.length > 0 && <p className="muted">{details.join(' · ')}</p>}
@@ -371,8 +400,8 @@ export default async function AccountPage({
       </section>
 
       {((bans.data ?? []) as Ban[]).length > 0 && (
-        <Card title="You are banned" text="Bans end on their own. Until then you can't join that game's official servers.">
-          <Bans bans={(bans.data ?? []) as Ban[]} productNames={productNames} />
+        <Card title="You are banned" text="Bans end on their own, at the time shown.">
+          <Bans bans={(bans.data ?? []) as Ban[]} productNames={productNames} profileBan={PROFILE_BAN_PRODUCT} />
         </Card>
       )}
 

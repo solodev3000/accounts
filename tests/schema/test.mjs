@@ -789,7 +789,8 @@ await as("authenticated", A, "update public.profiles set is_public = true where 
 const alicePage = await page("alice");
 ok("a public profile opens for signed-out visitors, whatever the capitals", alicePage?.id === A && alicePage.username === "Alice"
   && alicePage.display_name === "Alice Tosser" && typeof alicePage.member_since === "string");
-ok("and for signed-in ones", (await page("Alice", "authenticated", B))?.id === A);
+ok("and for signed-in ones", (await page("Alice", "authenticated", S1))?.id === A);
+ok("but not for a player either side of a block", (await page("Alice", "authenticated", B)) === null);
 ok("it lists the games played", alicePage.games.length === 1 && alicePage.games[0].id === "my-game" && alicePage.games[0].name === "My Game");
 const aliceRank = alicePage.ranks.find((r) => r.leaderboard === "my-game:high-score");
 ok("and the place on each leaderboard", alicePage.ranks.length === 1 && aliceRank.score === 100 && aliceRank.rank === 2
@@ -801,7 +802,8 @@ await as("authenticated", A, "select public.heartbeat('my-game')");
 const here = await page("Alice");
 ok("online shows the game", here.online === true && here.current_product.id === "my-game" && here.current_product.name === "My Game");
 ok("nothing private is on the page", Object.keys(here).sort().join() ===
-  "avatar_url,current_product,display_name,games,id,member_since,online,ranks,username");
+  "avatar_url,badges,bio,current_product,display_name,games,id,member_since,online,ranks,username,viewer,visibility"
+  && here.viewer === null);
 ok("a username nobody has gives nothing", (await page("nobody_here")) === null && (await page(null)) === null);
 await as("authenticated", G, "update public.profiles set username = 'Guesty', is_public = true where id = $1", [G], true);
 ok("a guest never gets a page", (await page("Guesty")) === null);
@@ -1132,7 +1134,7 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
     && (await as("authenticated", Pl, "select * from public.my_bans()")).rows[0].reason === "Cheating");
   ok("the player's page shows the account", seen.account.email === "player.one@x.test" && seen.profile.username === "Player_One");
   await fails("no admin ban is longer than 45 days either", "ban_too_long", () => boss("select public.admin_set_ban($1, 'my-game', true, 2000)", [Pl]));
-  await fails("a website can't be banned from", "bad_ban", () => boss("select public.admin_set_ban($1, 'monteworks', true)", [Pl]));
+  await fails("a website can't be banned from", "bad_ban", () => boss("select public.admin_set_ban($1, 'monteworks-arcade', true)", [Pl]));
 
   const appeal = (await as("authenticated", Pl, "select public.ban_appeal('my-game', 'Not me') a")).rows[0].a;
   const front = (await boss("select public.admin_overview() o")).rows[0].o;
@@ -1162,6 +1164,284 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
     && log[4].detail.reason === "Cheating");
   await db.query("delete from auth.users where id = $1", [Boss]);
   ok("a deleted admin is off the list", (await db.query("select count(*)::int n from public.admins")).rows[0].n === 0);
+}
+
+// --- social profiles (20261215000200): who sees a page, picture, bio, badges, posts, reports, profile bans
+{
+  const make = async (email, username, guest = false) => {
+    const id = (await db.query("insert into auth.users (email, is_anonymous) values ($1, $2) returning id", [email, guest])).rows[0].id;
+    if (username) await as("authenticated", id, "update public.profiles set username = $2 where id = $1", [id, username], guest);
+    return id;
+  };
+  const Ow = await make("owner@x.test", "Owner");
+  const Fr = await make("frenn@x.test", "Frenn");
+  const St = await make("stranger@x.test", "Stranger");
+  const Nn = await make("noname@x.test", null);
+  const Gu = await make(null, "Guest_Page", true);
+  const Mod = await make("mod@x.test", "Moddy");
+  await db.query("insert into public.admins (user_id) values ($1)", [Mod]);
+  const mod = (sql, params = []) => as("authenticated", Mod, sql, params);
+  const view = async (who, name = "Owner") =>
+    (await as(who ? "authenticated" : "anon", who, "select public.public_profile($1) p", [name])).rows[0].p;
+  const postsOf = async (who, name = "Owner", before = null) =>
+    (await as(who ? "authenticated" : "anon", who, "select public.profile_posts($1, $2) p", [name, before])).rows[0].p;
+  const setVis = (who, v) => as("authenticated", who, "update public.profiles set visibility = $2 where id = $1", [who, v]);
+  const row = async (who) => (await db.query("select visibility, is_public, bio, avatar_url from public.profiles where id = $1", [who])).rows[0];
+
+  // who can see a page
+  ok("a new page is private", (await row(Ow)).visibility === "private" && (await view(null)) === null && (await view(St)) === null);
+  const self = await view(Ow);
+  ok("but its owner can always see it", self?.id === Ow && self.viewer.relation === "self" && self.viewer.can_post === true
+    && self.viewer.can_report === false);
+  await setVis(Ow, "link");
+  ok("anyone with the link, signed out too", (await view(null))?.id === Ow && (await row(Ow)).is_public === true);
+  const asStranger = await view(St);
+  ok("a stranger sees no relation and may report", asStranger.viewer.relation === "none"
+    && asStranger.viewer.can_comment === false && asStranger.viewer.can_report === true);
+  await as("authenticated", Ow, "update public.profiles set is_public = false where id = $1", [Ow]);
+  ok("the old switch off means private", (await row(Ow)).visibility === "private");
+  await as("authenticated", Ow, "update public.profiles set is_public = true where id = $1", [Ow]);
+  ok("and on means anyone with the link", (await row(Ow)).visibility === "link");
+  await setVis(Ow, "friends");
+  ok("friends only counts as on for the old switch", (await row(Ow)).is_public === true);
+  await as("authenticated", Ow, "update public.profiles set is_public = true where id = $1", [Ow]);
+  ok("switching it on again leaves friends only alone", (await row(Ow)).visibility === "friends");
+  ok("friends only: not for signed-out visitors or strangers", (await view(null)) === null && (await view(St)) === null);
+  await as("authenticated", St, "select public.friend_request($1)", [Ow]);
+  ok("nor for someone who has only asked", (await view(St)) === null);
+  await as("authenticated", Ow, "select public.friend_request($1)", [Fr]);
+  await as("authenticated", Fr, "select public.friend_request($1)", [Ow]);
+  const asFriend = await view(Fr);
+  ok("a friend sees it, and may comment", asFriend?.viewer.relation === "friends" && asFriend.viewer.can_comment === true
+    && asFriend.viewer.can_post === false);
+  await fails("the setting takes only the three values", "check constraint", () => setVis(Ow, "everyone"));
+  ok("another player can't change it", (await as("authenticated", St,
+    "update public.profiles set visibility = 'link' where id = $1", [Ow])).affectedRows === 0 && (await row(Ow)).visibility === "friends");
+  await setVis(Ow, "link");
+  ok("a stranger's request shows as incoming to the owner", (await as("authenticated", Ow,
+    "select status from public.friends_list() where user_id = $1", [St])).rows[0].status === "incoming");
+  ok("and as outgoing on the page for the stranger", (await view(St)).viewer.relation === "outgoing");
+  await as("authenticated", Ow, "select public.block_user($1)", [St]);
+  ok("a block hides the page from the blocked player", (await view(St)) === null && (await view(null))?.id === Ow);
+  await as("authenticated", Ow, "select public.unblock_user($1)", [St]);
+  await as("authenticated", St, "select public.block_user($1)", [Ow]);
+  ok("and from the one who blocked", (await view(St)) === null);
+  await as("authenticated", St, "select public.unblock_user($1)", [Ow]);
+  await as("authenticated", Gu, "update public.profiles set visibility = 'link' where id = $1", [Gu], true);
+  ok("a guest still never gets a page", (await view(null, "Guest_Page")) === null && (await view(Gu, "Guest_Page")) === null);
+
+  // picture
+  await fails("players can't set a picture address themselves", "permission denied", () =>
+    as("authenticated", Ow, "update public.profiles set avatar_url = 'https://evil.test/x.png' where id = $1", [Ow]));
+  await db.exec(`create schema if not exists storage;
+    create table if not exists storage.objects (bucket_id text, name text, owner_id text, metadata jsonb,
+      created_at timestamptz not null default now())`);
+  const room = async (who, name, guest = false) =>
+    (await as("authenticated", who, "select public.avatar_upload_room($1) r", [name], guest)).rows[0].r;
+  const pic = `${Ow}/1765800000000.jpg`;
+  ok("a picture may go in the player's own folder", (await room(Ow, pic)) === true);
+  ok("not in someone else's", (await room(St, pic)) === false);
+  for (const bad of [`${Ow}/x.png`, `${Ow}/../${St}/1765800000000.jpg`, `${Ow}/1765800000000.jpg.html`, `${Ow}/a/1765800000000.jpg`]) {
+    ok(`not under a strange name: ${bad.slice(37)}`, (await room(Ow, bad)) === false);
+  }
+  ok("not by a guest", (await room(Gu, `${Gu}/1765800000000.jpg`, true)) === false);
+  await fails("a file that isn't there can't be the picture", "bad_picture", () =>
+    as("authenticated", Ow, "select public.profile_set_picture($1)", [pic]));
+  await db.query("insert into storage.objects (bucket_id, name, owner_id) values ('avatars', $1, $2)", [pic, Ow]);
+  const url = (await as("authenticated", Ow, "select public.profile_set_picture($1) u", [pic])).rows[0].u;
+  ok("an uploaded file becomes the picture", url === (await db.query("select public.avatar_base() b")).rows[0].b + pic
+    && (await view(null)).avatar_url === url);
+  const stPic = `${St}/1765800000001.jpg`;
+  await db.query("insert into storage.objects (bucket_id, name, owner_id) values ('avatars', $1, $2)", [stPic, St]);
+  await fails("someone else's file can't be", "bad_picture", () =>
+    as("authenticated", Ow, "select public.profile_set_picture($1)", [stPic]));
+  await db.query("insert into storage.objects (bucket_id, name, owner_id) values ('avatars', $1, $2), ('avatars', $3, $2)",
+    [`${Ow}/1765800000002.jpg`, Ow, `${Ow}/1765800000003.jpg`]);
+  ok("three files in the folder is the most", (await room(Ow, `${Ow}/1765800000004.jpg`)) === false);
+  await db.query("delete from storage.objects where name like $1 and name <> $2", [`${Ow}/%`, pic]);
+  ok("the picture shows to friends in their list", (await as("authenticated", Fr,
+    "select avatar_url from public.friends_list() where user_id = $1", [Ow])).rows[0].avatar_url === url);
+
+  // bio
+  const kept = (await as("authenticated", Ow, "select public.profile_set_bio($1) b",
+    ["  Hello\r\n\r\n\r\n\n  \nworld‮  "])).rows[0].b;
+  ok("a bio is tidied: line ends, empty lines, hidden characters", kept === "Hello\n\nworld" && (await view(null)).bio === kept,
+    JSON.stringify(kept));
+  await fails("a bio is 200 characters at most", "bad_bio", () =>
+    as("authenticated", Ow, "select public.profile_set_bio($1)", ["x".repeat(201)]));
+  await fails("and isn't readable from the profiles table", "permission denied", () =>
+    as("authenticated", St, "select bio from public.profiles where id = $1", [Ow]));
+
+  // badges
+  await db.query(`insert into public.entitlements (user_id, sku_id, source)
+    values ($1, 'my-game:dlc-1', 'unlock'), ($1, 'my-game:coins-1000', 'purchase')`, [Ow]);
+  const shown = (await view(null)).badges;
+  ok("unlocked items are badges, bought ones aren't", shown.length === 1 && shown[0].id === "my-game:dlc-1"
+    && shown[0].name === "Expansion 1" && shown[0].game === "My Game");
+  await as("authenticated", Ow, "select public.profile_hide_badge('my-game:dlc-1', true)");
+  const mine = (await as("authenticated", Ow, "select public.my_profile() p")).rows[0].p;
+  ok("a hidden badge leaves the page but not the owner's list", (await view(null)).badges.length === 0
+    && mine.badges.length === 1 && mine.badges[0].hidden === true && mine.bio === kept && mine.visibility === "link");
+  await as("authenticated", Ow, "select public.profile_hide_badge('my-game:dlc-1', false)");
+  ok("and comes back when shown again", (await view(null)).badges.length === 1);
+  await fails("an unknown item can't be hidden", "unknown_sku", () =>
+    as("authenticated", Ow, "select public.profile_hide_badge('nope', true)"));
+
+  // posts and comments
+  const post = async (who, body, guest = false) =>
+    (await as("authenticated", who, "select public.profile_post($1) id", [body], guest)).rows[0].id;
+  const comment = async (who, p, body) =>
+    (await as("authenticated", who, "select public.profile_comment($1, $2) id", [p, body])).rows[0].id;
+  const P1 = await post(Ow, "  First post!  ");
+  ok("the owner posts on their page", (await postsOf(null))[0].body === "First post!");
+  await fails("signed-out visitors can't post", "permission denied", () => as("anon", null, "select public.profile_post('x')"));
+  await fails("guests can't", "sign_in_needed", () => post(Gu, "hi", true));
+  await fails("a post needs a username to live at", "username_needed", () => post(Nn, "hi"));
+  await fails("an empty post is refused", "bad_post", () => post(Ow, " \n "));
+  await fails("and a long one", "bad_post", () => post(Ow, "x".repeat(501)));
+  const C1 = await comment(Fr, P1, "Nice!");
+  await comment(Ow, P1, "Thanks");
+  const thread = (await postsOf(St))[0].comments;
+  ok("friends and the owner comment, oldest first", thread.length === 2 && thread[0].id === C1 && thread[0].username === "Frenn"
+    && thread[0].has_page === false && thread[1].body === "Thanks");
+  await fails("strangers can't comment", "friends_only", () => comment(St, P1, "hey"));
+  await fails("nor anyone on a post that isn't there", "no_post", () => comment(Fr, 999999, "hey"));
+  await fails("an empty comment is refused", "bad_comment", () => comment(Fr, P1, "  "));
+  await setVis(Ow, "private");
+  await fails("a friend can't comment on a page they can't see", "no_post", () => comment(Fr, P1, "hey"));
+  ok("and its posts aren't shown", (await postsOf(Fr)) === null && (await postsOf(Ow)).length === 1);
+  await setVis(Ow, "link");
+  await as("authenticated", Ow, "select public.block_user($1)", [Fr]);
+  ok("a blocked player's comments are hidden", (await postsOf(null))[0].comments.length === 1);
+  await as("authenticated", Ow, "select public.unblock_user($1)", [Fr]);
+  ok("and back after the block ends", (await postsOf(null))[0].comments.length === 2);
+  await fails("blocking ended the friendship, so no more comments", "friends_only", () => comment(Fr, P1, "hey"));
+  await as("authenticated", Ow, "select public.friend_request($1)", [Fr]);
+  await as("authenticated", Fr, "select public.friend_request($1)", [Ow]);
+  await fails("only its writer or the page's owner can take a comment down", "no_comment", () =>
+    as("authenticated", St, "select public.profile_comment_delete($1)", [C1]));
+  const C2 = await comment(Fr, P1, "Second");
+  await as("authenticated", Fr, "select public.profile_comment_delete($1)", [C2]);
+  await as("authenticated", Ow, "select public.profile_comment_delete($1)", [C1]);
+  ok("the writer and the owner can", (await postsOf(null))[0].comments.length === 1);
+  await fails("only the owner can take a post down", "no_post", () =>
+    as("authenticated", Fr, "select public.profile_post_delete($1)", [P1]));
+
+  await db.query("insert into public.profile_posts (user_id, body) select $1, 'filler ' || g from generate_series(1, 19) g", [Ow]);
+  await fails("20 posts a day", "too_many_posts", () => post(Ow, "one more"));
+  const page1 = await postsOf(null);
+  const page2 = await postsOf(null, "Owner", page1[9].id);
+  ok("posts come 10 at a time, newest first", page1.length === 10 && page1[0].body === "filler 19"
+    && page2.length === 10 && page2[0].id < page1[9].id && (await postsOf(null, "Owner", page2[9].id)).length === 0);
+  await db.query("delete from public.profile_posts where user_id = $1 and body like 'filler %'", [Ow]);
+  await db.query("insert into public.profile_comments (post_id, user_id, body) select $1, $2, 'c' from generate_series(1, 100)", [P1, Fr]);
+  await fails("100 comments a day", "too_many_comments", () => comment(Fr, P1, "more"));
+  await db.query("update public.profile_comments set created_at = now() - interval '2 days' where user_id = $1", [Fr]);
+  await db.query("insert into public.profile_comments (post_id, user_id, body) select $1, $2, 'c' from generate_series(1, 99)", [P1, Ow]);
+  await fails("200 on one post", "post_full", () => comment(Fr, P1, "more"));
+  await db.query("delete from public.profile_comments where body = 'c'");
+
+  // friends lists and leaderboards say who has a page
+  ok("friends lists say whose page can be opened", (await as("authenticated", Fr,
+    "select has_page from public.friends_list() where user_id = $1", [Ow])).rows[0].has_page === true);
+  await db.query("insert into public.leaderboard_scores (leaderboard_id, user_id, score) values ('my-game:high-score', $1, 5)", [Ow]);
+  const board = (await as("authenticated", St, "select username, has_page from public.leaderboard_top('my-game:high-score', 200)")).rows;
+  ok("and so do leaderboards", board.find((r) => r.username === "Owner")?.has_page === true
+    && board.filter((r) => r.username !== "Owner").every((r) => r.has_page === false));
+
+  // reports
+  const report = (who, target, kind, reason, item = null, detail = "") =>
+    as("authenticated", who, "select public.profile_report($1, $2, $3, $4, $5)", [target, kind, reason, detail, item]);
+  await report(St, Ow, "bio", "offensive", null, "rude");
+  await report(St, Ow, "bio", "offensive", null, "again");
+  await fails("players can't read reports", "permission denied", () => as("authenticated", St, "select * from public.profile_reports"));
+  await fails("nor the admin list", "not_admin", () => as("authenticated", St, "select public.admin_profile_reports()"));
+  let queue = (await mod("select public.admin_profile_reports() q")).rows[0].q;
+  ok("a report reaches the admin once, with what it said", queue.reports.length === 1 && queue.reports[0].content === kept
+    && queue.reports[0].current === kept && queue.reports[0].reporter === "Stranger" && queue.reports[0].detail === "rude");
+  ok("the newest pictures are there to skim", queue.pictures.some((p) => p.username === "Owner" && p.avatar_url === url));
+  await fails("nobody reports themself", "bad_report", () => report(Ow, Ow, "bio", "spam"));
+  await fails("a reason is one of the list", "bad_report", () => report(St, Ow, "bio", "ugly"));
+  await fails("a post report needs the post", "bad_report", () => report(St, Ow, "post", "spam"));
+  await fails("and it must be theirs", "nothing_to_report", () => report(St, Fr, "post", "spam", P1));
+  await fails("nothing to report is refused", "nothing_to_report", () => report(St, Fr, "picture", "spam"));
+  await fails("signed-out visitors can't report", "permission denied", () =>
+    as("anon", null, "select public.profile_report($1, 'bio', 'spam')", [Ow]));
+  await report(St, Ow, "post", "spam", P1);
+  const C3 = await comment(Fr, P1, "a comment to report");
+  await report(St, Fr, "comment", "harassment", C3);
+  await report(St, Ow, "name", "impersonation");
+  await report(St, Ow, "picture", "offensive");
+  queue = (await mod("select public.admin_profile_reports() q")).rows[0].q;
+  ok("every kind can be reported", queue.reports.map((r) => r.kind).join() === "bio,post,comment,name,picture"
+    && queue.reports[3].content === "@Owner");
+  await db.query(`insert into public.profile_reports (target, kind, content, reason, reporter, open)
+    select $1, 'bio', 'x', 'spam', $2, false from generate_series(1, 15)`, [Fr, St]);
+  await report(St, Fr, "name", "spam");
+  ok("20 reports a day from one player, then quietly no more", (await db.query(
+    "select count(*)::int n from public.profile_reports where reporter = $1 and kind = 'name' and target = $2", [St, Fr])).rows[0].n === 0);
+  await db.query("delete from public.profile_reports where content = 'x'");
+
+  // an admin takes things down
+  const bioReport = queue.reports[0].id;
+  await mod("select public.admin_profile_remove($1, 'bio')", [Ow]);
+  ok("removing a bio clears it and closes its reports", (await row(Ow)).bio === ""
+    && (await db.query("select open from public.profile_reports where id = $1", [bioReport])).rows[0].open === false);
+  await mod("select public.admin_profile_remove($1, 'post', $2)", [Ow, P1]);
+  ok("removing a post takes its comments and their reports", (await postsOf(null)).length === 0
+    && (await db.query("select count(*)::int n from public.profile_reports where open and kind in ('post', 'comment')")).rows[0].n === 0);
+  await mod("select public.admin_profile_remove($1, 'picture')", [Ow]);
+  ok("removing a picture clears it", (await row(Ow)).avatar_url === null);
+  const nameReport = (await mod("select public.admin_profile_reports() q")).rows[0].q.reports.find((r) => r.kind === "name").id;
+  await mod("select public.admin_profile_report_close($1)", [nameReport]);
+  await fails("a dismissed report can't be closed twice", "no_open_report", () =>
+    mod("select public.admin_profile_report_close($1)", [nameReport]));
+  await fails("a post removal needs the post", "bad_remove", () => mod("select public.admin_profile_remove($1, 'post')", [Ow]));
+  await fails("players can't remove things", "not_admin", () =>
+    as("authenticated", St, "select public.admin_profile_remove($1, 'bio')", [Ow]));
+  const front = (await mod("select public.admin_overview() o")).rows[0].o;
+  ok("it's all in the admin log, and the front page counts open reports", front.log.slice(0, 4).map((l) => l.action).join() ===
+    "profile_report_dismissed,profile_remove,profile_remove,profile_remove" && front.profile_reports === 0
+    && front.log[1].detail.kind === "picture" && front.log[3].detail.content === kept);
+
+  // a profile ban
+  await mod("select public.admin_set_ban($1, 'monteworks', true, 24, 'Spam on your page')", [Ow]);
+  await fails("a profile ban stops posts", "profile_banned", () => post(Ow, "still here"));
+  await fails("and bios", "profile_banned", () => as("authenticated", Ow, "select public.profile_set_bio('hi')"));
+  await fails("and name changes", "profile_banned", () =>
+    as("authenticated", Ow, "update public.profiles set display_name = 'New Me' where id = $1", [Ow]));
+  ok("and pictures", (await room(Ow, `${Ow}/1765800000009.jpg`)) === false);
+  const P2 = await post(Fr, "a post by Frenn");
+  await fails("and comments", "profile_banned", () => comment(Ow, P2, "hi"));
+  const banned = await view(Ow);
+  ok("the page says so", banned.viewer.can_post === false && banned.viewer.can_comment === false);
+  ok("the owner sees when it ends", (await as("authenticated", Ow, "select public.my_profile() p")).rows[0].p.banned_until !== null);
+  ok("it is one of their bans", (await as("authenticated", Ow, "select product_id, reason from public.my_bans()")).rows
+    .some((b) => b.product_id === "monteworks" && b.reason === "Spam on your page"));
+  ok("it isn't listed as a game played", (await view(null)).games.every((g) => g.id !== "monteworks"));
+  const appeal = (await as("authenticated", Ow, "select public.ban_appeal('monteworks', 'Sorry') id")).rows[0].id;
+  ok("the admin player view shows it", (await mod("select public.admin_player($1) p", [Ow])).rows[0].p.social.ban.reason
+    === "Spam on your page");
+  await mod("select public.admin_answer_appeal($1, true)", [appeal]);
+  const P3 = await post(Ow, "back again");
+  ok("and an accepted appeal lifts it", Number(P3) > 0);
+  await comment(Fr, P3, "Welcome back");
+
+  // the admin's view of a player, and the player's own copy of their data
+  const social = (await mod("select public.admin_player($1) p", [Ow])).rows[0].p.social;
+  ok("the admin player view shows the page's parts", social.visibility === "link" && social.posts === 1 && social.ban === null);
+  const exported = (await as("authenticated", Fr, "select public.account_export() e")).rows[0].e;
+  ok("download my data has posts, comments and reports sent", exported.posts.length === 1 && exported.comments.length === 1
+    && exported.comments[0].post_owner === "Owner" && Array.isArray(exported.reports_sent) && exported.profile.bio === "");
+  ok("and the reports the player sent", (await as("authenticated", St, "select public.account_export() e")).rows[0].e.reports_sent.length === 5);
+  ok("the old versions aren't callable", (await db.query(`select count(*)::int n from information_schema.routine_privileges
+    where routine_name in ('account_export_base', 'admin_player_base', 'admin_overview_base')
+      and grantee in ('anon', 'authenticated', 'PUBLIC')`)).rows[0].n === 0);
+
+  // a name taken down
+  await mod("select public.admin_profile_remove($1, 'name')", [Ow]);
+  ok("removing a name takes the page down until there's a new one", (await view(null)) === null
+    && (await db.query("select username from public.profiles where id = $1", [Ow])).rows[0].username === null);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

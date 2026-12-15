@@ -16,14 +16,14 @@ export type Ban = {
   appealed_at: string | null
 }
 
-type Props = { bans: Ban[]; productNames: Record<string, string> }
+type Props = { bans: Ban[]; productNames: Record<string, string>; profileBan: string }
 
 // "2026-12-12 06:28 UTC": the same on the server and in the browser.
 function when(at: string): string {
   return `${at.slice(0, 16).replace('T', ' ')} UTC`
 }
 
-function BanRow({ ban, product }: { ban: Ban; product: string }) {
+function BanRow({ ban, product, posting }: { ban: Ban; product: string; posting: boolean }) {
   const supabase = createClient()
   const [message, setMessage] = useState('')
   const { busy, error, info, run } = useRun()
@@ -41,10 +41,15 @@ function BanRow({ ban, product }: { ban: Ban; product: string }) {
     <li style={{ display: 'block' }}>
       <div className="item-text">
         <span>
-          Banned from {product} until {when(ban.banned_until)}
+          {posting ? 'Banned from posting' : `Banned from ${product}`} until {when(ban.banned_until)}
         </span>
         <span className="muted">
           Since {when(ban.banned_at)} · {ban.reason ? `Reason: ${ban.reason}` : 'No reason was given.'}
+        </span>
+        <span className="muted">
+          {posting
+            ? 'Until then you can\u2019t post, comment, or change your picture, bio or names.'
+            : 'Until then you can\u2019t join its official servers.'}
         </span>
       </div>
 
@@ -84,11 +89,16 @@ function BanRow({ ban, product }: { ban: Ban; product: string }) {
 }
 
 // Shown above everything else on the account page while a ban is in force.
-export function Bans({ bans, productNames }: Props) {
+export function Bans({ bans, productNames, profileBan }: Props) {
   return (
     <ul className="list">
       {bans.map((ban) => (
-        <BanRow key={ban.product_id} ban={ban} product={productNames[ban.product_id] ?? ban.product_id} />
+        <BanRow
+          key={ban.product_id}
+          ban={ban}
+          product={productNames[ban.product_id] ?? ban.product_id}
+          posting={ban.product_id === profileBan}
+        />
       ))}
     </ul>
   )

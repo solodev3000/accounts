@@ -5,6 +5,9 @@ import { createClient } from '@/lib/supabase/client'
 import { Status, useRun } from '@/app/account/use-run'
 import { ArcadeGames } from './arcade'
 import { ArcadeUploads } from './arcade-uploads'
+import { ProfileReports, takeDown } from './profile-reports'
+import { Avatar } from '@/app/ui/avatar'
+import { PROFILE_BAN_PRODUCT } from '@/lib/profile'
 
 type Named = { id: string; name: string }
 
@@ -40,6 +43,7 @@ export type Overview = {
   backup: { finished_at: string | null; stale: boolean; hours_ago?: number; tables?: number; rows?: number; accounts?: number }
   appeals: Appeal[]
   log: LogEntry[]
+  profile_reports: number
 }
 
 type Found = {
@@ -71,6 +75,15 @@ type Player = {
     ban_note: string | null
   }[]
   appeals: { id: number; product_id: string; message: string; status: string; answer: string | null; created_at: string }[]
+  social: {
+    visibility: 'private' | 'friends' | 'link'
+    avatar_url: string | null
+    bio: string
+    posts: number
+    comments: number
+    open_reports: number
+    ban: { banned_at: string; banned_until: string; reason: string | null; note: string | null } | null
+  } | null
 }
 
 type Props = { overview: Overview; products: Named[]; currencies: Named[]; skus: Named[] }
@@ -84,6 +97,7 @@ const PROBLEMS: Record<string, string> = {
   ban_too_long: 'A ban can last 45 days (1,080 hours) at most.',
   bad_appeal: 'The answer can be up to 1,000 characters.',
   no_open_appeal: 'That appeal has already been answered.',
+  bad_remove: 'There is nothing to remove there.',
   bad_grant: 'Check the grant: an amount other than 0 (up to 1,000,000) and a reason up to 80 characters.',
   insufficient_funds: 'The player does not have that much to take.',
   unknown_sku: 'There is no such item.',
@@ -93,6 +107,8 @@ const PROBLEMS: Record<string, string> = {
 function problem(error: { message?: string | null } | null): string {
   return (error?.message && PROBLEMS[error.message]) || 'Something went wrong. Try again.'
 }
+
+const VISIBILITY_LABEL = { private: 'only them', friends: 'friends', link: 'anyone with the link' } as const
 
 // "2026-12-12 06:28 UTC": the same on the server and in the browser.
 function when(at: string | null): string {
@@ -236,7 +252,16 @@ function PlayerPanel({
     act(() => supabase.rpc('admin_grant_item', { p_user: id, p_sku: sku }), 'Item given.')
   }
 
+  function remove(kind: 'picture' | 'bio' | 'name') {
+    run(async () => {
+      const problem = await takeDown(supabase, id, kind, null)
+      if (problem) return problem
+      reload()
+    }, 'Removed.')
+  }
+
   const name = player.profile?.display_name || player.profile?.username || 'Player'
+  const social = player.social
   return (
     <>
       <h3 className="subhead">{name}</h3>
@@ -250,8 +275,16 @@ function PlayerPanel({
         <li>
           <span>Username</span>
           <span className="muted">
-            {player.profile?.username ? `@${player.profile.username}` : 'None'}
-            {player.profile?.is_public ? ' · public profile' : ''}
+            {player.profile?.username ? (
+              social && social.visibility !== 'private' ? (
+                <a href={`/u/${player.profile.username}`}>@{player.profile.username}</a>
+              ) : (
+                `@${player.profile.username}`
+              )
+            ) : (
+              'None'
+            )}
+            {social ? ` · page: ${VISIBILITY_LABEL[social.visibility]}` : ''}
           </span>
         </li>
         <li>
@@ -280,6 +313,58 @@ function PlayerPanel({
           <span className="muted">{player.owned.map((o) => nameOf(skus, o.sku_id)).join(', ') || 'Nothing'}</span>
         </li>
       </ul>
+
+      {social && (
+        <>
+          <h3 className="subhead">Page</h3>
+          <ul className="list">
+            <li>
+              <div className="item">
+                <Avatar name={name} seed={id} url={social.avatar_url} />
+                <div className="item-text">
+                  <span style={{ whiteSpace: 'pre-line' }}>{social.bio || 'No bio'}</span>
+                  <span className="muted">
+                    {social.posts} posts · {social.comments} comments · {social.open_reports} open reports
+                  </span>
+                </div>
+              </div>
+              <span className="row">
+                {social.avatar_url && (
+                  <button type="button" className="secondary small" disabled={busy} onClick={() => remove('picture')}>
+                    Remove picture
+                  </button>
+                )}
+                {social.bio && (
+                  <button type="button" className="secondary small" disabled={busy} onClick={() => remove('bio')}>
+                    Clear bio
+                  </button>
+                )}
+                {(player.profile?.username || player.profile?.display_name) && (
+                  <button type="button" className="secondary small" disabled={busy} onClick={() => remove('name')}>
+                    Clear names
+                  </button>
+                )}
+              </span>
+            </li>
+            {social.ban && (
+              <li>
+                <div className="item-text">
+                  <span>
+                    <span className="badge neutral">Banned from posting</span>
+                  </span>
+                  <span className="muted">
+                    Until {when(social.ban.banned_until)} · {social.ban.reason ?? 'No reason'}
+                    {social.ban.note ? ` · Note: ${social.ban.note}` : ''}
+                  </span>
+                </div>
+                <button type="button" className="secondary small" disabled={busy} onClick={() => unban(PROFILE_BAN_PRODUCT)}>
+                  Lift ban
+                </button>
+              </li>
+            )}
+          </ul>
+        </>
+      )}
 
       <h3 className="subhead">Games</h3>
       <ul className="list">
@@ -316,7 +401,7 @@ function PlayerPanel({
       <form onSubmit={onBan}>
         <div className="field-grid">
           <label>
-            Game
+            From
             <select value={banProduct} onChange={(e) => setBanProduct(e.target.value)}>
               {products.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -578,6 +663,10 @@ function logLine(entry: LogEntry, products: Named[]): string {
       return `approved ${who}'s Arcade game ${detail.slug}`
     case 'arcade_upload_reject':
       return `sent back ${who}'s Arcade game ${detail.slug}`
+    case 'profile_remove':
+      return `took down ${who}'s ${detail.kind}${detail.content ? `: ${String(detail.content).slice(0, 80)}` : ''}`
+    case 'profile_report_dismissed':
+      return `dismissed a report about ${who}`
     default:
       return `${entry.action} ${who}`
   }
@@ -621,6 +710,13 @@ export function AdminConsole({ overview, products, currencies, skus }: Props) {
             ))}
           </ul>
         )}
+      </Card>
+
+      <Card
+        title={overview.profile_reports > 0 ? `Player reports (${overview.profile_reports})` : 'Player reports'}
+        text="What players reported on each other's pages. Pictures, bios and posts show without waiting, so check here."
+      >
+        <ProfileReports />
       </Card>
 
       <Card title="Players" text="Look someone up to see their account, ban them, or fix their wallet.">

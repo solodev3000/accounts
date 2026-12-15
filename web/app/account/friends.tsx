@@ -17,6 +17,7 @@ export type Friend = {
   online: boolean | null
   current_product: string | null
   last_seen_at: string | null
+  has_page: boolean
 }
 
 type Props = { friends: Friend[]; productNames: Record<string, string> }
@@ -48,9 +49,17 @@ function lastSeen(at: string | null, now: number | null): string {
 function Person({ friend, detail, online }: { friend: Friend; detail: string; online?: boolean }) {
   return (
     <div className="item">
-      <Avatar name={label(friend)} seed={friend.user_id} online={online} />
+      <Avatar name={label(friend)} seed={friend.user_id} url={friend.avatar_url} online={online} />
       <div className="item-text">
-        <span>{label(friend)}</span>
+        <span>
+          {friend.has_page && friend.username ? (
+            <a className="name-link" href={`/u/${friend.username}`}>
+              {label(friend)}
+            </a>
+          ) : (
+            label(friend)
+          )}
+        </span>
         <span className="muted">{detail}</span>
       </div>
     </div>

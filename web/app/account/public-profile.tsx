@@ -1,51 +1,54 @@
 'use client'
 
 import { createClient } from '@/lib/supabase/client'
+import { VISIBILITY, type Visibility } from '@/lib/profile'
 import { Status, useRun } from './use-run'
 
-type Props = { userId: string; username: string; isPublic: boolean }
+type Props = { userId: string; username: string; visibility: Visibility }
 
-// The switch for the player's public page (/u/<username>). Off until they turn it on.
-export function PublicProfile({ userId, username, isPublic }: Props) {
+// Who can open the player's page (/u/<username>): only them, their friends, or anyone with the
+// link. Only them until they choose otherwise.
+export function PublicProfile({ userId, username, visibility }: Props) {
   const supabase = createClient()
   const { busy, error, info, run } = useRun()
 
-  function set(value: boolean) {
-    run(
-      async () => {
-        const { error } = await supabase.from('profiles').update({ is_public: value }).eq('id', userId)
-        if (error) return 'Could not change that. Try again.'
-      },
-      value ? 'Your profile is public.' : 'Your profile is private.',
-    )
+  function set(value: Visibility) {
+    if (value === visibility) return
+    run(async () => {
+      const { error } = await supabase.from('profiles').update({ visibility: value }).eq('id', userId)
+      if (error) return 'Could not change that. Try again.'
+    }, 'Saved.')
   }
 
   if (!username) return <p className="empty">Pick a username above first. It becomes your page&rsquo;s address.</p>
 
   const path = `/u/${username}`
+  const chosen = VISIBILITY.find((v) => v.id === visibility) ?? VISIBILITY[0]
   return (
     <>
-      <p className="muted" style={{ marginTop: 0 }}>
-        A public profile shows anyone with the link your names, when you joined, the games you play, your leaderboard
-        places, and whether you&rsquo;re online and in which game. Your email, wallet and friends are never shown.
-      </p>
-      {isPublic ? (
-        <div className="row">
-          <span>
-            Your page:{' '}
-            <a href={path} target="_blank" rel="noopener">
-              {path}
-            </a>
-          </span>
-          <button type="button" className="secondary small" disabled={busy} onClick={() => set(false)}>
-            Make it private
+      <div className="segmented three" role="group" aria-label="Who can see your page">
+        {VISIBILITY.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            aria-pressed={option.id === visibility}
+            disabled={busy}
+            onClick={() => set(option.id)}
+          >
+            {option.label}
           </button>
-        </div>
-      ) : (
-        <button type="button" disabled={busy} onClick={() => set(true)}>
-          Make my profile public
-        </button>
-      )}
+        ))}
+      </div>
+      <p className="muted" style={{ marginTop: 0 }}>
+        {chosen.text} Your page shows your picture, bio, badges, posts, the games you play, your leaderboard places,
+        and whether you&rsquo;re online. Your email, wallet and friends list are never shown.
+      </p>
+      <div className="row">
+        <a className="button-link" href={path}>
+          {visibility === 'private' ? 'Preview your page' : 'Open your page'}
+        </a>
+        {visibility !== 'private' && <span className="muted small-text">accounts.monteworks.com{path}</span>}
+      </div>
       <Status error={error} info={info} />
     </>
   )

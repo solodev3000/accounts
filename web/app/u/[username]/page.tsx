@@ -2,13 +2,18 @@ import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { USERNAME_PATTERN } from '@/lib/account'
+import { loginPath } from '@/lib/paths'
+import { shownName, type Badge, type Post, type ReportKind, type Viewer, type Visibility } from '@/lib/profile'
 import { Brand } from '@/app/ui/brand'
 import { Avatar } from '@/app/ui/avatar'
 import { LegalLinks } from '@/app/ui/legal-links'
 import { GamepadIcon } from '@/app/ui/icons'
+import { FriendButton } from './friend-button'
+import { ReportButton } from './report'
+import { Posts } from './posts'
 
-// A player's public page. It exists only while they have switched it on in their account;
-// what it may show is decided by public_profile() in the database, not here.
+// A player's page. Who may see it (only them, their friends, or anyone with the link) and what it
+// shows are decided by public_profile() and profile_posts() in the database, not here.
 
 type Game = { id: string; name: string }
 type Rank = { leaderboard: string; name: string; product: string; score: number; rank: number }
@@ -16,14 +21,19 @@ type PublicProfile = {
   id: string
   username: string
   display_name: string | null
+  avatar_url: string | null
+  bio: string
+  visibility: Visibility
   member_since: string
   online: boolean
   current_product: Game | null
   games: Game[]
   ranks: Rank[]
+  badges: Badge[]
+  viewer: Viewer | null
 }
 
-// Players choose to share the link; search engines are not sent to these pages.
+// Players choose who has the link; search engines are not sent to these pages.
 export const metadata: Metadata = {
   title: 'Player · Monteworks',
   robots: { index: false, follow: false },
@@ -37,34 +47,104 @@ export default async function PublicProfilePage({ params }: { params: Promise<{ 
   if (!USERNAME_PATTERN.test(username)) notFound()
 
   const supabase = await createClient()
-  const { data, error } = await supabase.rpc('public_profile', { p_username: username })
+  const [{ data, error }, posts, auth] = await Promise.all([
+    supabase.rpc('public_profile', { p_username: username }),
+    supabase.rpc('profile_posts', { p_username: username }),
+    supabase.auth.getUser(),
+  ])
   if (error) throw new Error('Could not load the profile.')
-  // Private, a guest, or no such player: all the same from outside.
+  // Private, friends only, blocked, a guest, or no such player: all the same from outside.
   if (!data) notFound()
 
   const profile = data as PublicProfile
-  const name = profile.display_name || profile.username
+  const viewerId = auth.data.user?.id ?? null
+  const viewer = profile.viewer
+  const isOwner = viewer?.relation === 'self'
+  const name = shownName(profile.display_name, profile.username)
   const status = profile.online
     ? profile.current_product
       ? `In ${profile.current_product.name}`
       : 'Online'
     : 'Offline'
+  const reportable: ReportKind[] = [
+    ...(profile.avatar_url ? (['picture'] as const) : []),
+    ...(profile.bio ? (['bio'] as const) : []),
+    'name',
+  ]
 
   return (
     <main className="account">
       <header className="topbar">
         <Brand label="Player" />
-        <a href="/account">Your account</a>
+        {viewerId ? <a href="/account">Your account</a> : <a href={loginPath(`/u/${profile.username}`)}>Sign in</a>}
       </header>
 
-      <section className="hero">
-        <Avatar name={name} seed={profile.id} large online={profile.online} />
+      {isOwner && profile.visibility !== 'link' && (
+        <p className="notice ok" style={{ marginTop: 0 }}>
+          {profile.visibility === 'private'
+            ? 'Only you can see this page.'
+            : 'Only you and your friends can see this page.'}{' '}
+          <a href="/account">Change who can see it</a>
+        </p>
+      )}
+
+      <section className="hero profile-hero">
+        <Avatar name={name} seed={profile.id} url={profile.avatar_url} large online={profile.online} />
         <div className="hero-text">
           <h1>{name}</h1>
           <p className="muted">
             @{profile.username} · {status} · Joined {joined.format(new Date(profile.member_since))}
           </p>
+          {profile.bio && <p className="bio">{profile.bio}</p>}
         </div>
+        <div className="hero-actions">
+          {isOwner && (
+            <a className="button-link" href="/account">
+              Edit your page
+            </a>
+          )}
+          {viewer && !isOwner && <FriendButton owner={profile.id} relation={viewer.relation} />}
+          {!viewer && <a href={loginPath(`/u/${profile.username}`)}>Sign in to add friend</a>}
+          {viewer?.can_report && <ReportButton target={profile.id} kinds={reportable} />}
+        </div>
+      </section>
+
+      {profile.badges.length > 0 && (
+        <section className="card">
+          <header className="card-head">
+            <h2>Badges</h2>
+            <p className="muted">Unlocked by playing across Monteworks games.</p>
+          </header>
+          <ul className="badges">
+            {profile.badges.map((badge) => (
+              <li key={badge.id} title={`Unlocked ${badge.unlocked_at.slice(0, 10)}`}>
+                <strong>{badge.name}</strong>
+                {badge.game && <span className="muted">{badge.game}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="card">
+        <header className="card-head">
+          <h2>Posts</h2>
+          {viewer && !isOwner && !viewer.can_comment && viewer.relation !== 'friends' && (
+            <p className="muted">Friends of {name} can comment.</p>
+          )}
+        </header>
+        {posts.error ? (
+          <p className="notice error" style={{ margin: 0 }}>
+            Could not load the posts.
+          </p>
+        ) : (
+          <Posts
+            owner={{ id: profile.id, username: profile.username, name, avatarUrl: profile.avatar_url }}
+            viewerId={viewerId}
+            viewer={viewer}
+            posts={(posts.data ?? []) as Post[]}
+          />
+        )}
       </section>
 
       <section className="card">
