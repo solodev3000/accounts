@@ -4,7 +4,6 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Status, useRun } from '@/app/account/use-run'
 import { ArcadeGames } from './arcade'
-import { ArcadeUploads } from './arcade-uploads'
 import { ProfileReports, takeDown } from './profile-reports'
 import { Avatar } from '@/app/ui/avatar'
 import { PROFILE_BAN_PRODUCT } from '@/lib/profile'
@@ -721,10 +720,6 @@ export function AdminConsole({ overview, products, currencies, skus }: Props) {
 
       <Card title="Players" text="Look someone up to see their account, ban them, or fix their wallet.">
         <Players products={products} currencies={currencies} skus={skus} />
-      </Card>
-
-      <Card title="Arcade uploads" text="Games other people sent in. Nothing is public until you approve it here.">
-        <ArcadeUploads />
       </Card>
 
       <Card title="Arcade games" text="The games on arcade.monteworks.com. A game shows there once it is Live.">
