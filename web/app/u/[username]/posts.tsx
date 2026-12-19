@@ -15,6 +15,7 @@ import {
   type Post,
   type Viewer,
 } from '@/lib/profile'
+import { previewPosts } from '@/lib/preview'
 import { ReportButton } from './report'
 
 type Props = {
@@ -23,11 +24,13 @@ type Props = {
   viewerId: string | null
   viewer: Viewer | null
   posts: Post[]
+  // The owner is looking at their page as someone else: nothing here may act.
+  preview?: boolean
 }
 
 // The owner's posts, newest first, with their friends' comments. What anyone may do here is
 // decided by the database; the buttons only show what it will allow.
-export function Posts({ owner, viewerId, viewer, posts: loaded }: Props) {
+export function Posts({ owner, viewerId, viewer, posts: loaded, preview = false }: Props) {
   const supabase = createClient()
   const [posts, setPosts] = useState(loaded)
   const [more, setMore] = useState(loaded.length === POSTS_PER_PAGE)
@@ -48,9 +51,10 @@ export function Posts({ owner, viewerId, viewer, posts: loaded }: Props) {
       p_username: owner.username,
       p_before: posts[posts.length - 1].id,
     })
+    const found = (data ?? []) as Post[]
+    const next = preview ? await previewPosts(supabase, found, owner.id) : found
     setLoading(false)
     if (error || !data) return setFailed('Could not load older posts.')
-    const next = data as Post[]
     setPosts((shown) => [...shown, ...next])
     setMore(next.length === POSTS_PER_PAGE)
   }
@@ -71,7 +75,7 @@ export function Posts({ owner, viewerId, viewer, posts: loaded }: Props) {
       ) : (
         <ul className="posts">
           {posts.map((post) => (
-            <PostItem key={post.id} post={post} owner={owner} viewerId={viewerId} viewer={viewer} />
+            <PostItem key={post.id} post={post} owner={owner} viewerId={viewerId} viewer={viewer} preview={preview} />
           ))}
         </ul>
       )}
@@ -137,11 +141,13 @@ function PostItem({
   owner,
   viewerId,
   viewer,
+  preview,
 }: {
   post: Post
   owner: Props['owner']
   viewerId: string | null
   viewer: Viewer | null
+  preview: boolean
 }) {
   const supabase = createClient()
   const { busy, error, run } = useRun()
@@ -165,7 +171,7 @@ function PostItem({
             <span className="muted small-text">{postedAt(post.created_at)}</span>
           </div>
         </div>
-        <span className="row">
+        <span className="row" inert={preview}>
           {isOwner && (
             <button type="button" className="link quiet" disabled={busy} onClick={remove}>
               Delete
@@ -180,25 +186,31 @@ function PostItem({
       {(post.comments.length > 0 || viewer?.can_comment) && (
         <div className="comments">
           {post.comments.map((comment) => (
-            <CommentItem key={comment.id} comment={comment} ownerId={owner.id} viewerId={viewerId} canReport={Boolean(viewer)} />
+            <CommentItem key={comment.id} comment={comment} ownerId={owner.id} viewerId={viewerId} canReport={Boolean(viewer)} preview={preview} />
           ))}
-          {viewer?.can_comment && <CommentForm post={post.id} />}
+          {viewer?.can_comment && (
+            <div className="still" inert={preview}>
+              <CommentForm post={post.id} />
+            </div>
+          )}
         </div>
       )}
     </li>
   )
 }
 
-function CommentItem({
+export function CommentItem({
   comment,
   ownerId,
   viewerId,
   canReport,
+  preview = false,
 }: {
   comment: Comment
   ownerId: string
   viewerId: string | null
   canReport: boolean
+  preview?: boolean
 }) {
   const supabase = createClient()
   const { busy, error, run } = useRun()
@@ -228,7 +240,11 @@ function CommentItem({
               Delete
             </button>
           )}
-          {canReport && !mine && <ReportButton target={comment.user_id} kinds={['comment']} item={comment.id} />}
+          {canReport && !mine && (
+            <span className="still" inert={preview}>
+              <ReportButton target={comment.user_id} kinds={['comment']} item={comment.id} />
+            </span>
+          )}
         </div>
         <p className="post-body">{comment.body}</p>
         <Status error={error} info="" />

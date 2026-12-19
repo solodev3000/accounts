@@ -46,7 +46,7 @@ function lastSeen(at: string | null, now: number | null): string {
   return 'Last seen over a year ago'
 }
 
-function Person({ friend, detail, online }: { friend: Friend; detail: string; online?: boolean }) {
+export function Person({ friend, detail, online }: { friend: Friend; detail: string; online?: boolean }) {
   return (
     <div className="item">
       <Avatar name={label(friend)} seed={friend.user_id} url={friend.avatar_url} online={online} />

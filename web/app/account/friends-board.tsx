@@ -20,6 +20,33 @@ type Props = { boards: Board[]; productNames: Record<string, string>; userId: st
 
 const number = new Intl.NumberFormat('en-US')
 
+// One place on a leaderboard.
+export function EntryRow({ entry, you }: { entry: Entry; you?: boolean }) {
+  const name = entry.display_name || entry.username || 'Player'
+  return (
+    <li>
+      <div className="item">
+        <span className="rank">{entry.rank}</span>
+        <Avatar name={name} seed={entry.user_id} url={entry.avatar_url} />
+        <div className="item-text">
+          <span>
+            {entry.has_page && entry.username ? (
+              <a className="name-link" href={`/u/${entry.username}`}>
+                {name}
+              </a>
+            ) : (
+              name
+            )}
+            {you ? ' (you)' : ''}
+          </span>
+          {entry.username && <span className="muted">@{entry.username}</span>}
+        </div>
+      </div>
+      <strong>{number.format(entry.score)}</strong>
+    </li>
+  )
+}
+
 // One game's leaderboard, cut down to the player and their friends.
 export function FriendsBoard({ boards, productNames, userId }: Props) {
   const supabase = createClient()
@@ -76,31 +103,9 @@ export function FriendsBoard({ boards, productNames, userId }: Props) {
         </p>
       ) : (
         <ul className="list" style={{ marginTop: '1rem' }}>
-          {entries.map((entry) => {
-            const name = entry.display_name || entry.username || 'Player'
-            return (
-              <li key={entry.user_id}>
-                <div className="item">
-                  <span className="rank">{entry.rank}</span>
-                  <Avatar name={name} seed={entry.user_id} url={entry.avatar_url} />
-                  <div className="item-text">
-                    <span>
-                      {entry.has_page && entry.username ? (
-                        <a className="name-link" href={`/u/${entry.username}`}>
-                          {name}
-                        </a>
-                      ) : (
-                        name
-                      )}
-                      {entry.user_id === userId ? ' (you)' : ''}
-                    </span>
-                    {entry.username && <span className="muted">@{entry.username}</span>}
-                  </div>
-                </div>
-                <strong>{number.format(entry.score)}</strong>
-              </li>
-            )
-          })}
+          {entries.map((entry) => (
+            <EntryRow key={entry.user_id} entry={entry} you={entry.user_id === userId} />
+          ))}
         </ul>
       )}
     </>

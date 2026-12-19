@@ -1202,3 +1202,129 @@ button.picture-choice[aria-pressed='true'] {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.35);
 }
+
+/* ---------- what others see: "View as" on /u/<username>, the card on /account ---------- */
+.still {
+  display: contents;
+}
+
+.view-as {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  background: var(--accent-soft);
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  border-radius: var(--radius);
+}
+
+.view-as-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.view-as > p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.segmented.five {
+  flex: 1 1 22rem;
+  grid-template-columns: repeat(5, auto);
+  margin: 0;
+}
+
+.segmented a {
+  display: grid;
+  place-items: center;
+  min-height: 2.25rem;
+  padding: 0.3rem 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: center;
+  color: var(--muted);
+  text-decoration: none;
+  border: 1px solid transparent;
+  border-radius: 9px;
+}
+
+.segmented a:hover {
+  color: var(--text);
+}
+
+.segmented a[aria-current] {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--border-strong);
+}
+
+.with-preview {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+}
+
+.with-preview > * {
+  min-width: 0;
+}
+
+.preview-body {
+  display: grid;
+  justify-items: center;
+  gap: 0.3rem;
+  margin: 1.1rem 0;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.preview-body > * {
+  max-width: 100%;
+}
+
+.preview-name {
+  margin-top: 0.6rem;
+  font-size: 1.2rem;
+}
+
+.preview-bio {
+  margin: 0.4rem 0 0;
+  white-space: pre-line;
+}
+
+.preview-body ul.badges {
+  justify-content: center;
+  margin-top: 0.6rem;
+}
+
+@media (min-width: 960px) {
+  .with-preview {
+    grid-template-columns: minmax(0, 1fr) 16rem;
+  }
+
+  .preview-card {
+    grid-column: 2;
+    grid-row: 1;
+    position: sticky;
+    top: 1rem;
+  }
+}
+
+@media (max-width: 560px) {
+  .segmented.five {
+    flex-basis: 100%;
+    grid-template-columns: repeat(6, 1fr);
+  }
+
+  .segmented.five a {
+    grid-column: span 2;
+  }
+
+  .segmented.five a:nth-child(n + 4) {
+    grid-column: span 3;
+  }
+}

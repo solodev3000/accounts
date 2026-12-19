@@ -8,6 +8,7 @@ import { PublicProfile } from './public-profile'
 import { PictureForm } from './picture-form'
 import { BioForm } from './bio-form'
 import { Badges } from './badges'
+import { PreviewCard, ProfileDraft } from './preview-card'
 import { EmailForm } from './email-form'
 import { PasswordForm } from './password-form'
 import { Identities } from './identities'
@@ -51,6 +52,7 @@ type MyProfile = {
 }
 
 const number = new Intl.NumberFormat('en-US')
+const joined = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
 
 function Card({ title, text, children }: { title: string; text?: string; children: ReactNode }) {
   return (
@@ -88,7 +90,7 @@ export default async function AccountPage({
   const today = new Date().toISOString().slice(0, 10)
 
   const [profile, links, currencies, products, wallets, entitlements, ledger, friends, blocks, boards, reward, claims, sessions, rules, skus, bans, admin, mine, pictures] = await Promise.all([
-    supabase.from('profiles').select('username, display_name').eq('id', user.id).maybeSingle(),
+    supabase.from('profiles').select('username, display_name, created_at').eq('id', user.id).maybeSingle(),
     supabase.from('platform_links').select('platform, platform_user_id, linked_at').eq('user_id', user.id),
     supabase.from('currencies').select('id, name'),
     supabase.from('products').select('id, name'),
@@ -150,7 +152,7 @@ export default async function AccountPage({
   const page = (mine.data ?? null) as MyProfile | null
   const postingBanned = Boolean(page?.banned_until)
 
-  const profileTab = (
+  const profileForms = (
     <>
       <Card title="Profile" text="How other players see you in games and friend lists.">
         <ProfileForm userId={user.id} username={username} displayName={displayName} />
@@ -184,6 +186,28 @@ export default async function AccountPage({
       )}
     </>
   )
+
+  // Guests have no page, so nothing to preview.
+  const profileTab =
+    !user.is_anonymous && page ? (
+      <ProfileDraft>
+        <div className="with-preview">
+          <PreviewCard
+            userId={user.id}
+            username={username}
+            displayName={displayName}
+            bio={page.bio}
+            avatarUrl={page.avatar_url}
+            badges={page.badges}
+            visibility={page.visibility}
+            joined={profile.data?.created_at ? joined.format(new Date(profile.data.created_at)) : null}
+          />
+          <div>{profileForms}</div>
+        </div>
+      </ProfileDraft>
+    ) : (
+      profileForms
+    )
 
   const securityTab = (
     <>

@@ -3,6 +3,7 @@
 import { useState, type FormEvent } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { BIO_MAX, profileProblem } from '@/lib/profile'
+import { useProfileDraft } from './preview-card'
 import { Status, useRun } from './use-run'
 
 // A few lines about the player, shown on their page.
@@ -10,13 +11,16 @@ export function BioForm({ bio: saved, banned }: { bio: string; banned: boolean }
   const supabase = createClient()
   const [bio, setBio] = useState(saved)
   const { busy, error, info, run } = useRun()
+  const { edit } = useProfileDraft()
 
   function onSave(event: FormEvent) {
     event.preventDefault()
     run(async () => {
       const { data, error } = await supabase.rpc('profile_set_bio', { p_bio: bio })
       if (error) return profileProblem(error)
-      setBio((data as string | null) ?? '')
+      const kept = (data as string | null) ?? ''
+      setBio(kept)
+      edit({ bio: kept })
     }, 'Saved.')
   }
 
@@ -31,7 +35,10 @@ export function BioForm({ bio: saved, banned }: { bio: string; banned: boolean }
           placeholder="A few words about you"
           disabled={banned}
           value={bio}
-          onChange={(e) => setBio(e.target.value)}
+          onChange={(e) => {
+            setBio(e.target.value)
+            edit({ bio: e.target.value })
+          }}
         />
       </label>
       <div className="row spread">
