@@ -25,8 +25,10 @@ import { SignOutButton } from './sign-out'
 import { Tabs } from './tabs'
 import { Brand } from '@/app/ui/brand'
 import { Avatar } from '@/app/ui/avatar'
+import { Backdrop } from '@/app/ui/marquee'
 import { LegalLinks } from '@/app/ui/legal-links'
 import { AlertIcon, FriendsIcon, MailIcon, ShieldIcon, UserIcon, WalletIcon } from '@/app/ui/icons'
+import { lightOf, readDesign, sceneOf, type GameCard, type SavedDesign } from '@/lib/design'
 import { PROFILE_BAN_PRODUCT, type Badge, type ProfilePicture, type Visibility } from '@/lib/profile'
 
 type Named = { id: string; name: string }
@@ -47,6 +49,7 @@ type MyProfile = {
   avatar_url: string | null
   bio: string
   visibility: Visibility
+  design: SavedDesign
   badges: Badge[]
   banned_until: string | null
 }
@@ -128,9 +131,16 @@ export default async function AccountPage({
   ])
 
   const blockedIds = (blocks.data ?? []).map((row) => row.blocked as string)
-  const blocked = blockedIds.length
-    ? await supabase.from('profiles').select('id, username, display_name').in('id', blockedIds)
-    : { data: [], error: null }
+  // Their own page, for the look of it: which game leads it decides its light and backdrop.
+  const [blocked, onPage] = await Promise.all([
+    blockedIds.length
+      ? supabase.from('profiles').select('id, username, display_name').in('id', blockedIds)
+      : { data: [], error: null },
+    profile.data?.username
+      ? supabase.rpc('public_profile', { p_username: profile.data.username })
+      : { data: null, error: null },
+  ])
+  const show = onPage.data as { spotlight: string | null; games: GameCard[] } | null
   const blockedRows = (blocked.data ?? []) as BlockedPlayer[]
 
   const email = realEmail(user.email)
@@ -151,6 +161,10 @@ export default async function AccountPage({
   const details = [username && `@${username}`, email !== shownName && email].filter(Boolean)
   const page = (mine.data ?? null) as MyProfile | null
   const postingBanned = Boolean(page?.banned_until)
+  const design = readDesign(page?.design)
+  const lead = show?.games.find((game) => game.id === show.spotlight) ?? null
+  const light = lightOf(design, lead)
+  const scene = sceneOf(design, lead)
 
   const profileForms = (
     <>
@@ -200,6 +214,10 @@ export default async function AccountPage({
             avatarUrl={page.avatar_url}
             badges={page.badges}
             visibility={page.visibility}
+            design={design}
+            light={light}
+            scene={scene}
+            rank={design.numbers ? (lead?.career?.name ?? null) : null}
             joined={profile.data?.created_at ? joined.format(new Date(profile.data.created_at)) : null}
           />
           <div>{profileForms}</div>
@@ -412,7 +430,8 @@ export default async function AccountPage({
         </span>
       </header>
 
-      <section className="hero">
+      <section className="hero lit">
+        <Backdrop scene={scene} dim={design.dim} light={light} />
         <Avatar name={shownName} seed={user.id} url={page?.avatar_url} large />
         <div className="hero-text">
           <h1>{shownName}</h1>

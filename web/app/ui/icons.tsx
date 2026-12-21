@@ -39,6 +39,15 @@ export function EyeIcon({ size }: IconProps) {
   )
 }
 
+export function PinIcon({ size }: IconProps) {
+  return (
+    <Line size={size}>
+      <path d="M9 3h6l-1 7 3 3v2H7v-2l3-3-1-7Z" />
+      <path d="M12 15v6" />
+    </Line>
+  )
+}
+
 export function ShieldIcon({ size }: IconProps) {
   return (
     <Line size={size}>

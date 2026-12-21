@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { realEmail } from '@/lib/account'
 import { loginPath } from '@/lib/paths'
 import { Brand } from '@/app/ui/brand'
+import { House } from '@/app/ui/marquee'
 import { Avatar } from '@/app/ui/avatar'
 import { AlertIcon } from '@/app/ui/icons'
 import { AuthorizeForm } from './authorize-form'
@@ -16,6 +17,7 @@ function one(value: string | string[] | undefined): string {
 function Problem({ text }: { text: string }) {
   return (
     <main className="auth">
+      <House />
       <div className="auth-inner">
         <div className="auth-brand">
           <Brand />
@@ -74,6 +76,7 @@ export default async function AuthorizePage({ searchParams }: { searchParams: Se
 
   return (
     <main className="auth">
+      <House />
       <div className="auth-inner">
         <div className="auth-brand">
           <Brand />

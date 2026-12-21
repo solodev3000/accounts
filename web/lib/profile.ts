@@ -44,7 +44,15 @@ export const REPORT_KINDS: Record<ReportKind, string> = {
   comment: 'Comment',
 }
 
-export type Badge = { id: string; name: string; game: string | null; unlocked_at: string; hidden?: boolean }
+export type Badge = {
+  id: string
+  name: string
+  game: string | null
+  // its game's light, "#rrggbb"
+  colour?: string | null
+  unlocked_at: string
+  hidden?: boolean
+}
 
 export type Comment = {
   id: number
@@ -101,6 +109,7 @@ const PROBLEMS: Record<string, string> = {
   bad_picture: 'That picture isn’t one you can pick.',
   unknown_sku: 'That badge isn’t there any more.',
   bad_report: 'Pick a reason.',
+  bad_design: 'One of those choices isn’t there any more. Reload the page and try again.',
   nothing_to_report: 'That isn’t there any more.',
   bad_target: 'You can’t add that player.',
   not_allowed: 'You can’t add that player.',

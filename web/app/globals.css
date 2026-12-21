@@ -1,26 +1,35 @@
 :root {
+  /* Monteworks' own look, the same as monteworks.com (its assets/css/home.css). */
   color-scheme: dark;
-  --bg: #0b0a12;
-  --panel: rgba(255, 255, 255, 0.035);
-  --panel-strong: rgba(255, 255, 255, 0.06);
-  --field: rgba(6, 5, 12, 0.55);
-  --text: #f2f0fa;
-  --muted: #a39fb8;
-  --faint: #6f6b85;
-  --border: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --accent: #8b5cf6;
-  --accent-strong: #7c3aed;
-  --accent-soft: rgba(139, 92, 246, 0.16);
-  --accent-text: #ffffff;
-  --link: #b9a3ff;
+  --bg: #121011;
+  --bg-rgb: 18 16 17;
+  --card: #1b1819;
+  --line: #2c2728;
+  --line-hi: #3d3536;
+  --panel: rgba(255, 244, 235, 0.03);
+  --panel-strong: rgba(255, 244, 235, 0.06);
+  --field: rgba(8, 6, 7, 0.55);
+  --text: #f2ede9;
+  --soft: #cfc5bf;
+  --muted: #a69c97;
+  --faint: #8f847f;
+  --border: rgba(255, 244, 235, 0.1);
+  --border-strong: rgba(255, 244, 235, 0.18);
+  --accent: #ffb547;
+  --accent-rgb: 255 181 71;
+  --accent-strong: #ffc56b;
+  --accent-ink: #1a1208;
+  --accent-soft: rgba(255, 181, 71, 0.13);
+  --accent-text: #1a1208;
+  --link: #ffc56b;
+  --light: #ffb547;
   --danger: #ff8f8f;
   --danger-soft: rgba(255, 107, 107, 0.12);
   --ok: #5fe0a2;
   --ok-soft: rgba(95, 224, 162, 0.1);
   --radius: 12px;
   --radius-lg: 18px;
-  --shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.7);
+  --shadow: 0 24px 60px -30px rgba(0, 0, 0, 0.8);
 }
 
 * {
@@ -35,12 +44,11 @@ body {
   margin: 0;
   min-height: 100dvh;
   color: var(--text);
-  font: 16px/1.5 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  font: 16px/1.55 var(--font-body), system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
   background:
-    radial-gradient(58rem 36rem at 12% -12%, rgba(139, 92, 246, 0.24), transparent 62%),
-    radial-gradient(46rem 32rem at 100% 0%, rgba(79, 124, 255, 0.13), transparent 60%),
-    radial-gradient(40rem 30rem at 50% 115%, rgba(192, 80, 255, 0.1), transparent 60%),
+    radial-gradient(58rem 34rem at 10% -14%, rgba(255, 181, 71, 0.13), transparent 62%),
+    radial-gradient(46rem 32rem at 100% -4%, rgba(255, 70, 56, 0.1), transparent 60%),
     var(--bg);
   background-attachment: fixed;
 }
@@ -48,20 +56,20 @@ body {
 h1,
 h2,
 h3 {
-  font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  font-family: var(--font-head), var(--font-body), system-ui, sans-serif;
   letter-spacing: -0.015em;
   line-height: 1.2;
 }
 
 h1 {
-  font-size: 1.6rem;
-  font-weight: 650;
+  font-size: 1.7rem;
+  font-weight: 800;
   margin: 0;
 }
 
 h2 {
-  font-size: 1.05rem;
-  font-weight: 600;
+  font-size: 1.15rem;
+  font-weight: 700;
   margin: 0;
 }
 
@@ -78,7 +86,7 @@ strong {
 }
 
 ::selection {
-  background: rgba(139, 92, 246, 0.45);
+  background: rgba(255, 181, 71, 0.45);
 }
 
 /* ---------- Building blocks ---------- */
@@ -206,7 +214,7 @@ select:focus,
 textarea:focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.3);
+  box-shadow: 0 0 0 3px rgba(255, 181, 71, 0.3);
 }
 
 input.code-input {
@@ -245,12 +253,9 @@ button {
   font: inherit;
   font-weight: 600;
   color: var(--accent-text);
-  background: linear-gradient(180deg, var(--accent), var(--accent-strong));
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: var(--radius);
-  box-shadow:
-    0 8px 22px -10px rgba(124, 58, 237, 0.9),
-    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  background: var(--accent);
+  border: 1px solid transparent;
+  border-radius: 999px;
   cursor: pointer;
   transition:
     filter 0.15s,
@@ -309,9 +314,8 @@ button.danger:hover:not(:disabled) {
 
 button.small {
   min-height: 2.1rem;
-  padding: 0.3rem 0.8rem;
+  padding: 0.3rem 0.95rem;
   font-size: 0.85rem;
-  border-radius: 9px;
 }
 
 button.link {
@@ -389,16 +393,16 @@ button[aria-busy='true']::before {
   display: inline-flex;
   align-items: center;
   gap: 0.6rem;
-  font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
-  font-size: 1.1rem;
-  font-weight: 650;
+  font-family: var(--font-head), system-ui, sans-serif;
+  font-size: 1.2rem;
+  font-weight: 800;
   letter-spacing: -0.01em;
   color: var(--text);
   text-decoration: none;
 }
 
 .brand svg {
-  filter: drop-shadow(0 6px 14px rgba(124, 58, 237, 0.55));
+  flex: none;
 }
 
 .brand small {
@@ -431,7 +435,7 @@ button[aria-busy='true']::before {
   box-shadow:
     inset 0 0 0 1px rgba(255, 255, 255, 0.2),
     0 0 0 4px rgba(255, 255, 255, 0.05),
-    0 14px 34px -12px rgba(124, 58, 237, 0.8);
+    0 14px 34px -14px #000;
 }
 
 .avatar .presence {
@@ -442,7 +446,7 @@ button[aria-busy='true']::before {
   height: 0.7rem;
   border-radius: 50%;
   background: var(--faint);
-  border: 2px solid #15131f;
+  border: 2px solid var(--card);
 }
 
 .avatar .presence.on {
@@ -596,7 +600,7 @@ main.legal ul {
 }
 
 main.account {
-  max-width: 64rem;
+  max-width: 70rem;
   margin: 0 auto;
   padding: 1.25rem 1.25rem 4rem;
 }
@@ -692,7 +696,7 @@ main.account {
 .tabs button[aria-selected='true'] {
   color: var(--text);
   background: var(--accent-soft);
-  border-color: rgba(139, 92, 246, 0.35);
+  border-color: rgba(255, 181, 71, 0.35);
 }
 
 .tabs button[aria-selected='true'] svg {
@@ -707,8 +711,8 @@ main.account {
   font-weight: 700;
   line-height: 1.35rem;
   text-align: center;
-  color: #fff;
-  background: var(--accent-strong);
+  color: var(--accent-ink);
+  background: var(--accent);
   border-radius: 999px;
 }
 
@@ -966,7 +970,7 @@ a.button-link {
   text-decoration: none;
   background: var(--panel-strong);
   border: 1px solid var(--border-strong);
-  border-radius: 9px;
+  border-radius: 999px;
 }
 
 a.button-link:hover {
@@ -1015,7 +1019,7 @@ ul.badges > li {
   padding: 0.5rem 0.85rem;
   font-size: 0.85rem;
   background: var(--accent-soft);
-  border: 1px solid rgba(139, 92, 246, 0.35);
+  border: 1px solid rgba(255, 181, 71, 0.35);
   border-radius: var(--radius);
 }
 
@@ -1200,7 +1204,7 @@ button.picture-choice:hover:not(:disabled) {
 
 button.picture-choice[aria-pressed='true'] {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.35);
+  box-shadow: 0 0 0 3px rgba(255, 181, 71, 0.35);
 }
 
 /* ---------- what others see: "View as" on /u/<username>, the card on /account ---------- */
@@ -1215,8 +1219,8 @@ button.picture-choice[aria-pressed='true'] {
   gap: 0.5rem 1rem;
   margin: 1rem 0;
   padding: 0.75rem 1rem;
-  background: var(--accent-soft);
-  border: 1px solid rgba(139, 92, 246, 0.35);
+  background: rgb(var(--bg-rgb) / 0.78);
+  border: 1px solid rgba(255, 181, 71, 0.35);
   border-radius: var(--radius);
 }
 
@@ -1292,7 +1296,7 @@ button.picture-choice[aria-pressed='true'] {
 }
 
 .preview-bio {
-  margin: 0.4rem 0 0;
+  margin: 0 0 0.7rem;
   white-space: pre-line;
 }
 
@@ -1327,4 +1331,77 @@ button.picture-choice[aria-pressed='true'] {
   .segmented.five a:nth-child(n + 4) {
     grid-column: span 3;
   }
+}
+
+/* ---------- sign-in and hand-off: the curtain before the show ---------- */
+main.auth {
+  position: relative;
+  isolation: isolate;
+}
+
+.auth-house {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+}
+
+.auth-brand .brand {
+  font-size: 1.7rem;
+}
+
+.auth-brand .brand svg {
+  width: 42px;
+  height: 42px;
+}
+
+.auth-card {
+  position: relative;
+  padding-top: 2.9rem;
+  background: rgb(23 19 20 / 0.94);
+  border-color: rgba(255, 181, 71, 0.28);
+}
+
+/* a row of bulbs along the top of the card */
+.auth-card::before {
+  content: '';
+  position: absolute;
+  inset: 12px 18px auto;
+  height: 20px;
+  background: radial-gradient(circle, #fff 0 13%, #ffe0a8 20%, var(--accent) 31%, rgba(255, 181, 71, 0.3) 44%, transparent 64%) 0 0 / 20px 20px round no-repeat;
+}
+
+.auth-foot {
+  text-shadow: 0 1px 6px #000;
+}
+
+/* ---------- the top of the account page: the player's own backdrop ---------- */
+.hero.lit {
+  position: relative;
+  isolation: isolate;
+  margin: 1.25rem 0 1.5rem;
+  padding: 2.4rem 2rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.hero.lit .hero-text h1 {
+  font-size: 2.2rem;
+}
+
+.pin-small .pin {
+  width: 2.6rem;
+  height: 2.6rem;
+  margin: 0;
+  rotate: none;
+}
+
+@media (max-width: 760px) {
+  .hero.lit {
+    padding: 1.5rem 1.2rem;
+  }
+}
+
+.topbar .row {
+  flex-wrap: nowrap;
 }

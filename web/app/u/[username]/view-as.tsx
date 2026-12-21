@@ -1,10 +1,23 @@
+'use client'
+
 import Link from 'next/link'
 import { PREVIEWS, previewPath, type PreviewAs } from '@/lib/preview'
 import { EyeIcon } from '@/app/ui/icons'
 
 // The owner's switch between their own view of the page and everybody else's.
 // `shut`: the person being previewed can't open the page.
-export function ViewAs({ username, as, shut }: { username: string; as: PreviewAs | null; shut: boolean }) {
+// `onDesign`: opens the designer, from the owner's own view.
+export function ViewAs({
+  username,
+  as,
+  shut,
+  onDesign,
+}: {
+  username: string
+  as: PreviewAs | null
+  shut: boolean
+  onDesign?: () => void
+}) {
   const chosen = PREVIEWS.find((p) => p.id === as)
   return (
     <section className="view-as" aria-label="See your page as someone else">
@@ -22,6 +35,11 @@ export function ViewAs({ username, as, shut }: { username: string; as: PreviewAs
           </Link>
         ))}
       </nav>
+      {onDesign && (
+        <button type="button" className="small" onClick={onDesign}>
+          Design your page
+        </button>
+      )}
       {chosen && (
         <p className="muted small-text" role="status">
           {shut ? 'Your page is closed to them.' : `${chosen.text} The buttons are only for show here.`}

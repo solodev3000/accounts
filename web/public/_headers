@@ -11,3 +11,9 @@
 # The premade profile pictures: they never change under the same name.
 /avatars/*
   Cache-Control: public, max-age=604800
+
+# Backdrops and game pictures on player pages, the same.
+/scenes/*
+  Cache-Control: public, max-age=604800
+/games/*
+  Cache-Control: public, max-age=604800

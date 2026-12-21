@@ -1,22 +1,14 @@
+// The Monteworks mark, as on monteworks.com (its assets/img/mark.svg).
 export function Brand({ label }: { label?: string }) {
   return (
     <span className="brand">
-      <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
-        <defs>
-          <linearGradient id="brand-mark" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#a78bfa" />
-            <stop offset="1" stopColor="#6d28d9" />
-          </linearGradient>
-        </defs>
-        <rect width="32" height="32" rx="9" fill="url(#brand-mark)" />
-        <path
-          d="M8.5 22V10.5l7.5 8 7.5-8V22"
-          fill="none"
-          stroke="#fff"
-          strokeWidth="2.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
+      <svg width="32" height="32" viewBox="0 0 64 64" aria-hidden="true">
+        <polygon
+          fill="#ffb547"
+          points="62.0,30.5 62.0,33.5 58.2,35.9 57.7,38.4 60.2,42.1 59.1,44.8 54.7,45.6 53.3,47.8 54.2,52.1 52.1,54.2 47.8,53.3 45.6,54.7 44.8,59.1 42.1,60.2 38.4,57.7 35.9,58.2 33.5,62.0 30.5,62.0 28.1,58.2 25.6,57.7 21.9,60.2 19.2,59.1 18.4,54.7 16.2,53.3 11.9,54.2 9.8,52.1 10.7,47.8 9.3,45.6 4.9,44.8 3.8,42.1 6.3,38.4 5.8,35.9 2.0,33.5 2.0,30.5 5.8,28.1 6.3,25.6 3.8,21.9 4.9,19.2 9.3,18.4 10.7,16.2 9.8,11.9 11.9,9.8 16.2,10.7 18.4,9.3 19.2,4.9 21.9,3.8 25.6,6.3 28.1,5.8 30.5,2.0 33.5,2.0 35.9,5.8 38.4,6.3 42.1,3.8 44.8,4.9 45.6,9.3 47.8,10.7 52.1,9.8 54.2,11.9 53.3,16.2 54.7,18.4 59.1,19.2 60.2,21.9 57.7,25.6 58.2,28.1"
         />
+        <circle cx="32" cy="32" r="21" fill="#2f7bff" />
+        <path transform="translate(14.72 14.72) scale(.54)" fill="#fff" d="M12 50V14H22L32 30L42 14H52V50H43V30L34 44H30L21 30V50Z" />
       </svg>
       Monteworks
       {label && <small>{label}</small>}

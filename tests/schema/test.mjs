@@ -802,7 +802,7 @@ await as("authenticated", A, "select public.heartbeat('my-game')");
 const here = await page("Alice");
 ok("online shows the game", here.online === true && here.current_product.id === "my-game" && here.current_product.name === "My Game");
 ok("nothing private is on the page", Object.keys(here).sort().join() ===
-  "avatar_url,badges,bio,current_product,display_name,games,id,member_since,online,ranks,username,viewer,visibility"
+  "auto_spotlight,avatar_url,badges,bio,current_product,design,display_name,games,id,member_since,online,pinned,ranks,spotlight,username,viewer,visibility"
   && here.viewer === null);
 ok("a username nobody has gives nothing", (await page("nobody_here")) === null && (await page(null)) === null);
 await as("authenticated", G, "update public.profiles set username = 'Guesty', is_public = true where id = $1", [G], true);
@@ -1438,6 +1438,170 @@ ok("banning after an ended ban starts a new one", Date.now() - fresh.banned_at.g
   await mod("select public.admin_profile_remove($1, 'name')", [Ow]);
   ok("removing a name takes the page down until there's a new one", (await view(null)) === null
     && (await db.query("select username from public.profiles where id = $1", [Ow])).rows[0].username === null);
+}
+
+// --- name in lights (20261219000100): games in the spotlight, page designs, pinned posts
+{
+  const file = readFileSync(join(dir, "20261219000100_name_in_lights.sql"), "utf8");
+  await db.exec("insert into public.products (id, name) values ('kill-comedy', 'Kill Comedy'), ('scary-night', 'Scary Night') on conflict do nothing");
+  const games = file.slice(file.indexOf("-- 4. The games so far"));
+  await db.exec(games);
+  await db.exec(games);
+  ok("the games' rows go in once their products exist, and only once", (await db.query(
+    "select (select count(*) from public.game_stats where product_id = 'kill-comedy')::int s, (select count(*) from public.game_ranks)::int r")).rows[0].r === 5);
+
+  const make = async (email, username) => {
+    const id = (await db.query("insert into auth.users (email) values ($1) returning id", [email])).rows[0].id;
+    await as("authenticated", id, "update public.profiles set username = $2, visibility = 'link' where id = $1", [id, username]);
+    return id;
+  };
+  const Act = await make("act@x.test", "The_Act");
+  const Fan = await make("fan@x.test", "The_Fan");
+  const view = async (who) =>
+    (await as(who ? "authenticated" : "anon", who, "select public.public_profile('The_Act') p")).rows[0].p;
+  const design = async (value, who = Act) =>
+    (await as("authenticated", who, "select public.profile_set_design($1) d", [JSON.stringify(value)])).rows[0].d;
+  const record = (data, product = "kill-comedy") => db.query(
+    `insert into public.game_characters (product_id, user_id, data, version) values ($1, $2, $3, 1)
+     on conflict (product_id, user_id) do update set data = excluded.data, updated_at = now()`, [product, Act, JSON.stringify(data)]);
+  const game = (page, id = "kill-comedy") => page.games.find((g) => g.id === id);
+  const stat = (page, id) => game(page).stats.find((s) => s.id === id)?.value;
+
+  // careers: the rungs are the game's own rules (CareerRules.cs, NeedsFor)
+  ok("someone who has played nothing has no games and no spotlight", (await view(null)).games.length === 0 && (await view(null)).spotlight === null);
+  const rungs = [
+    [{}, "Open Micer", 0],
+    [{ stage: { sets: 2 } }, "Open Micer", 66],
+    [{ stage: { sets: 3 } }, "Opener", 18],
+    [{ stage: { sets: 50, kills: 1 } }, "Opener", 75],
+    [{ stage: { sets: 8, kills: 2 } }, "Middle", 25],
+    [{ stage: { sets: 18, kills: 6 }, career: { hotRooms: 0 } }, "Middle", 66],
+    [{ stage: { sets: 18, kills: 6 }, career: { hotRooms: 4 } }, "Feature", 47],
+    [{ stage: { sets: 35, kills: 15, goldenTickets: 0 }, career: { hotRooms: 1, ovations: 0, tickets: 0 } }, "Feature", 75],
+    [{ stage: { sets: 35, kills: 15, goldenTickets: 1 }, career: { hotRooms: 1 } }, "Headliner", null],
+    [{ stage: { sets: 35, kills: 15 }, career: { hotRooms: 1, ovations: 1 } }, "Headliner", null],
+    // a rung further up never counts while one below is missing
+    [{ stage: { sets: 2, kills: 20 }, career: { hotRooms: 3, ovations: 3 } }, "Open Micer", 66],
+  ];
+  for (const [data, name, progress] of rungs) {
+    await record(data);
+    const career = game(await view(null)).career;
+    ok(`career: ${JSON.stringify(data)} is ${name}`, career.name === name && career.progress === progress
+      && career.steps[career.step] === name && career.steps.length === 5 && (career.needs.length === 0) === (name === "Headliner"),
+      JSON.stringify(career));
+  }
+  await record({ stage: { sets: "lots", kills: null, bombs: [4], tips: {} } });
+  ok("numbers that aren't numbers count as 0", stat(await view(null), "sets") === 0 && stat(await view(null), "kills") === 0
+    && stat(await view(null), "bombs") === 0);
+  await record({ stage: { sets: 12, kills: 3, bombs: 5, tomatoes: 40, bestHeat: 91, tipsEarned: 310 }, cash: 99999, isDeveloper: true, notes: ["my secret joke"] });
+  const page = await view(null);
+  ok("a page shows the game's numbers", stat(page, "sets") === 12 && stat(page, "best-heat") === 91 && stat(page, "tomatoes") === 40
+    && game(page).colour === "#ff4638" && game(page).link === "https://monteworks.com/KillComedy");
+  ok("and nothing else from the record", !/99999|secret joke|isDeveloper|cash/.test(JSON.stringify(page)));
+  ok("the older parts of the page are as they were", page.games[0].name === "Kill Comedy" && page.viewer === null && Array.isArray(page.badges)
+    && page.visibility === "link" && page.member_since && page.online === false);
+
+  // which game leads
+  ok("the game played last leads", page.spotlight === "kill-comedy");
+  await db.query("insert into public.product_plays (user_id, product_id) values ($1, 'scary-night'), ($1, 'my-game')", [Act]);
+  ok("one only opened doesn't take over from one with a record", (await view(null)).spotlight === "kill-comedy");
+  await record({ x: 1 }, "scary-night");
+  await db.query("update public.game_characters set updated_at = now() - interval '1 day' where user_id = $1 and product_id = 'kill-comedy'", [Act]);
+  ok("any game can lead, not only one", (await view(null)).spotlight === "scary-night");
+  await db.query("update public.profiles set last_seen_at = now(), current_product = 'my-game' where id = $1", [Act]);
+  ok("the game they're in now comes first", (await view(null)).spotlight === "my-game");
+  await db.query("update public.profiles set last_seen_at = null, current_product = null where id = $1", [Act]);
+  ok("a game without rows of its own still has a card", game(await view(null), "my-game").name === "My Game"
+    && game(await view(null), "my-game").colour === null && game(await view(null), "my-game").stats.length === 0);
+  await design({ spotlight: "kill-comedy" });
+  ok("a player can choose which", (await view(null)).spotlight === "kill-comedy");
+  await design({ spotlight: "none" });
+  ok("or none", (await view(null)).spotlight === null);
+  await design({ spotlight: "tomato-toss" });
+  ok("a chosen game they haven't played doesn't lead", (await view(null)).spotlight === null);
+  ok("only the owner is told which would lead by itself", (await view(null)).auto_spotlight === null && (await view(Fan)).auto_spotlight === null
+    && (await view(Act)).auto_spotlight === "scary-night");
+
+  // the design
+  const full = { backdrop: "curtain", dim: "light", font: "deco", size: "huge", sign: "gold", light: "pink", frame: "tube", motion: "still",
+    opener: "sold-out", picture: "star", panel: "lit", text: "book", caps: false, tilt: true, centred: false, spotlight: "auto",
+    order: ["posts", "spotlight", "pins", "games", "boards"], numbers: true, bad_nights: true, games: true, pins: true, boards: true };
+  const kept = await design(full);
+  ok("a design is kept as chosen, and everyone sees it", JSON.stringify(Object.entries(kept).sort()) === JSON.stringify(Object.entries(full).sort())
+    && (await view(null)).design.font === "deco" && (await as("authenticated", Act, "select public.my_profile() p")).rows[0].p.design.size === "huge");
+  for (const [name, bad] of [
+    ["a font nobody made", { font: "Comic Sans" }], ["styles of another kind", { font: "curtain" }], ["a stranger key", { css: "body{}" }],
+    ["markup", { opener: "<b>hi</b>" }], ["a number for a word", { size: 4 }], ["a word for a switch", { caps: "yes" }],
+    ["a part missing from the order", { order: ["posts", "spotlight", "pins", "games"] }],
+    ["a part twice", { order: ["posts", "posts", "spotlight", "pins", "games"] }], ["an unknown part", { order: ["posts", "x", "spotlight", "pins", "games"] }],
+    ["an order that isn't a list", { order: "posts" }], ["a website in the spotlight", { spotlight: "monteworks" }], ["no such game", { spotlight: "nope" }],
+    ["nothing at all for a style", { font: null }], ["a list", []], ["a word", "x"], ["something huge", { font: "x".repeat(5000) }],
+  ]) {
+    await fails(`a design refuses ${name}`, "bad_design", () => design(bad));
+  }
+  ok("a refused design changes nothing", (await view(null)).design.font === "deco");
+  await db.query("update public.profile_styles set active = false where kind = 'font' and id = 'deco'");
+  ok("a style switched off later drops out of the pages that use it", (await view(null)).design.font === undefined
+    && (await view(null)).design.size === "huge");
+  await fails("and can't be chosen any more", "bad_design", () => design({ font: "deco" }));
+  await db.query("update public.profile_styles set active = true where kind = 'font' and id = 'deco'");
+  await fails("signed-out visitors have no design", "permission denied", () => as("anon", null, "select public.profile_set_design('{}')"));
+  await fails("guests don't either", "sign_in_needed", () => as("authenticated", Act, "select public.profile_set_design('{}')", [], true));
+  await fails("the design can't be written around the rules", "permission denied", () =>
+    as("authenticated", Act, "update public.profiles set design = '{\"css\": \"x\"}' where id = $1", [Act]));
+  await fails("nor read from the profiles table", "permission denied", () => as("authenticated", Fan, "select design from public.profiles"));
+  await fails("players can't add styles", "permission denied", () =>
+    as("authenticated", Act, "insert into public.profile_styles (kind, id, name, sort) values ('font', 'mine', 'Mine', 99)"));
+  await fails("or change a game's numbers", "permission denied", () => as("authenticated", Act, "update public.game_stats set label = 'x'"));
+  await fails("or read a record through the helpers", "permission denied", () =>
+    as("authenticated", Fan, "select public.game_card($1, 'kill-comedy', true, true)", [Act]));
+  ok("an empty design is the default one", JSON.stringify(await design({})) === "{}");
+
+  // what's left off a page is never sent to anyone else
+  await db.query("insert into public.entitlements (user_id, sku_id, source) values ($1, 'my-game:dlc-1', 'unlock')", [Act]);
+  await db.query("insert into public.leaderboard_scores (leaderboard_id, user_id, score) values ('my-game:high-score', $1, 77)", [Act]);
+  await design({ spotlight: "kill-comedy", bad_nights: false });
+  ok("the bad nights can be left off", stat(await view(null), "sets") === 12 && stat(await view(null), "bombs") === undefined
+    && stat(await view(Fan), "tomatoes") === undefined);
+  ok("the owner still gets them, for the designer", stat(await view(Act), "bombs") === 5);
+  ok("nobody else is told that something was left off", Object.keys((await view(Fan)).design).length === 0
+    && (await view(Act)).design.bad_nights === false);
+  await design({ spotlight: "kill-comedy", numbers: false });
+  ok("so can every number, and the career", game(await view(Fan)).stats.length === 0 && game(await view(Fan)).career === null
+    && game(await view(Act)).career.name === "Middle");
+  await design({ spotlight: "kill-comedy", games: false, pins: false, boards: false });
+  const bare = await view(Fan);
+  ok("and games, badges and leaderboard places", bare.games.length === 1 && bare.games[0].id === "kill-comedy" && bare.badges.length === 0 && bare.ranks.length === 0);
+  const own = await view(Act);
+  ok("which the owner still gets", own.games.length === 3 && own.badges.length === 1 && own.ranks.length === 1);
+  await design({ spotlight: "none", games: false });
+  ok("with no spotlight either, no game is named", (await view(null)).games.length === 0);
+  await design({});
+
+  // pinned posts
+  const post = async (body, who = Act) => (await as("authenticated", who, "select public.profile_post($1) id", [body])).rows[0].id;
+  const pin = (id, who = Act) => as("authenticated", who, "select public.profile_pin_post($1)", [id]);
+  const first = await post("Pin me");
+  const second = await post("Newer");
+  const theirs = await post("Not yours", Fan);
+  ok("nothing is pinned at first", (await view(null)).pinned === null);
+  await pin(first);
+  ok("a pinned post comes with the page", (await view(null)).pinned.body === "Pin me" && Array.isArray((await view(null)).pinned.comments));
+  ok("and is still in the list", (await as("anon", null, "select public.profile_posts('The_Act') p")).rows[0].p.map((p) => p.id).join() === `${second},${first}`);
+  await pin(second);
+  ok("one at a time", (await view(null)).pinned.body === "Newer");
+  await fails("only your own", "no_post", () => pin(theirs));
+  await fails("and only signed in", "permission denied", () => as("anon", null, "select public.profile_pin_post($1)", [first]));
+  await as("authenticated", Act, "select public.profile_post_delete($1)", [second]);
+  ok("deleting a pinned post unpins it", (await view(null)).pinned === null);
+  await pin(first);
+  await pin(null);
+  ok("and it can be unpinned", (await view(null)).pinned === null);
+
+  // the rest of the rules still hold
+  await as("authenticated", Act, "update public.profiles set visibility = 'private' where id = $1", [Act]);
+  ok("a private page is still nobody else's", (await view(null)) === null && (await view(Fan)) === null && (await view(Act)).id === Act);
+  ok("the design is in the account's data file", (await as("authenticated", Act, "select public.account_export() e")).rows[0].e.profile.design !== undefined);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

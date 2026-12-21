@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { safeNext } from '@/lib/paths'
 import { Brand } from '@/app/ui/brand'
+import { House } from '@/app/ui/marquee'
 import { LegalLinks } from '@/app/ui/legal-links'
 import { LoginForm } from './login-form'
 
@@ -17,6 +18,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Search
 
   return (
     <main className="auth">
+      <House />
       <div className="auth-inner">
         <div className="auth-brand">
           <Brand />

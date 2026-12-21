@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Status, useRun } from '@/app/account/use-run'
 import { Avatar } from '@/app/ui/avatar'
+import { PinIcon } from '@/app/ui/icons'
 import {
   COMMENT_MAX,
   POST_MAX,
@@ -24,13 +25,15 @@ type Props = {
   viewerId: string | null
   viewer: Viewer | null
   posts: Post[]
+  // The post kept at the top; it's in the list too, at its own time.
+  pinned: Post | null
   // The owner is looking at their page as someone else: nothing here may act.
   preview?: boolean
 }
 
 // The owner's posts, newest first, with their friends' comments. What anyone may do here is
 // decided by the database; the buttons only show what it will allow.
-export function Posts({ owner, viewerId, viewer, posts: loaded, preview = false }: Props) {
+export function Posts({ owner, viewerId, viewer, posts: loaded, pinned, preview = false }: Props) {
   const supabase = createClient()
   const [posts, setPosts] = useState(loaded)
   const [more, setMore] = useState(loaded.length === POSTS_PER_PAGE)
@@ -60,6 +63,7 @@ export function Posts({ owner, viewerId, viewer, posts: loaded, preview = false 
   }
 
   const isOwner = viewerId === owner.id
+  const rest = pinned ? posts.filter((post) => post.id !== pinned.id) : posts
 
   return (
     <>
@@ -70,12 +74,20 @@ export function Posts({ owner, viewerId, viewer, posts: loaded, preview = false 
         </p>
       )}
 
-      {posts.length === 0 ? (
+      {rest.length === 0 && !pinned ? (
         <p className="empty">{isOwner ? 'Nothing posted yet. Say hello!' : 'Nothing posted yet.'}</p>
       ) : (
         <ul className="posts">
-          {posts.map((post) => (
-            <PostItem key={post.id} post={post} owner={owner} viewerId={viewerId} viewer={viewer} preview={preview} />
+          {(pinned ? [pinned, ...rest] : rest).map((post) => (
+            <PostItem
+              key={post.id}
+              post={post}
+              owner={owner}
+              viewerId={viewerId}
+              viewer={viewer}
+              pinned={post.id === pinned?.id}
+              preview={preview}
+            />
           ))}
         </ul>
       )}
@@ -141,12 +153,14 @@ function PostItem({
   owner,
   viewerId,
   viewer,
+  pinned,
   preview,
 }: {
   post: Post
   owner: Props['owner']
   viewerId: string | null
   viewer: Viewer | null
+  pinned: boolean
   preview: boolean
 }) {
   const supabase = createClient()
@@ -161,8 +175,21 @@ function PostItem({
     })
   }
 
+  function pin() {
+    run(async () => {
+      const { error } = await supabase.rpc('profile_pin_post', { p_post: pinned ? null : post.id })
+      if (error) return profileProblem(error)
+    })
+  }
+
   return (
-    <li className="post">
+    <li className={pinned ? 'post pinned' : 'post'}>
+      {pinned && (
+        <span className="pinned-mark">
+          <PinIcon size={14} />
+          Pinned
+        </span>
+      )}
       <div className="post-head">
         <div className="item">
           <Avatar name={owner.name} seed={owner.id} url={owner.avatarUrl} />
@@ -173,9 +200,14 @@ function PostItem({
         </div>
         <span className="row" inert={preview}>
           {isOwner && (
-            <button type="button" className="link quiet" disabled={busy} onClick={remove}>
-              Delete
-            </button>
+            <>
+              <button type="button" className="link quiet" disabled={busy} onClick={pin}>
+                {pinned ? 'Unpin' : 'Pin to top'}
+              </button>
+              <button type="button" className="link quiet" disabled={busy} onClick={remove}>
+                Delete
+              </button>
+            </>
           )}
           {viewer?.can_report && !isOwner && <ReportButton target={owner.id} kinds={['post']} item={post.id} />}
         </span>

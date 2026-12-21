@@ -40,12 +40,16 @@ export function PublicProfile({ userId, username, visibility }: Props) {
         ))}
       </div>
       <p className="muted" style={{ marginTop: 0 }}>
-        {chosen.text} Your page shows your picture, bio, badges, posts, the games you play, your leaderboard places,
-        and whether you&rsquo;re online. Your email, wallet and friends list are never shown.
+        {chosen.text} Your page shows your picture, bio, badges, posts, the games you play with your rank and numbers
+        in them, your leaderboard places, and whether you&rsquo;re online. You can leave most of that off under
+        Design your page. Your email, wallet and friends list are never shown.
       </p>
       <div className="row">
         <a className="button-link" href={path}>
           {visibility === 'private' ? 'Preview your page' : 'Open your page'}
+        </a>
+        <a className="button-link" href={`${path}?design=1`}>
+          Design your page
         </a>
         {visibility !== 'private' && <span className="muted small-text">accounts.monteworks.com{path}</span>}
       </div>
